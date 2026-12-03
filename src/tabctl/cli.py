@@ -37,6 +37,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--version", action="version", version=f"tabctl {__version__}"
     )
+    parser.add_argument(
+        "--instance",
+        metavar="NAME",
+        help="the Firefox started with TABCTL_INSTANCE=NAME "
+        "(default: $TABCTL_INSTANCE, else the one started without)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     ls = sub.add_parser("ls", help="list windows, groups and tabs")
@@ -160,12 +166,12 @@ def main(argv: list[str] | None = None) -> int:
                     rules_path=default_rules_path(os.environ),
                 )
             )
-        except HostRunningError as error:
+        except (HostRunningError, ValueError) as error:
             print(f"tabctl native-host: {error}", file=sys.stderr)
             return 1
         return 0
     try:
-        return run_command(args, find_socket(os.environ))
+        return run_command(args, find_socket(os.environ, args.instance))
     except TabctlError as error:
         print(f"tabctl: {error}", file=sys.stderr)
         return 1

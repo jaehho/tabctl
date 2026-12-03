@@ -57,10 +57,13 @@ class Host(unittest.TestCase):
         }
         self.sock = find_socket(self.env)
 
-    def start_host(self) -> subprocess.Popen:
+    def start_host(self, instance: str | None = None) -> subprocess.Popen:
+        env = dict(self.env)
+        if instance is not None:
+            env["TABCTL_INSTANCE"] = instance
         host = subprocess.Popen(
             [sys.executable, "-m", "tabctl", "native-host", "manifest", "id"],
-            env=self.env,
+            env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -121,6 +124,42 @@ class Host(unittest.TestCase):
         self.assertEqual(second.wait(5), 1)
         self.assertIn(b"already listens", second.stderr.read())
         self.assertIsNone(first.poll())
+
+    def test_hosts_of_two_instances_run_side_by_side(self):
+        default = self.start_host()
+        read_frame(default.stdout)
+        marimo = self.start_host("marimo")
+        read_frame(marimo.stdout)
+        self.assertIsNone(default.poll())
+        self.assertIsNone(marimo.poll())
+        self.assertTrue(self.sock.exists())
+        self.assertTrue(find_socket(self.env, "marimo").exists())
+
+    def test_the_cli_reaches_the_instance_it_names(self):
+        default = self.start_host()
+        read_frame(default.stdout)
+        marimo = self.start_host("marimo")
+        read_frame(marimo.stdout)
+        cli = subprocess.Popen(
+            [sys.executable, "-m", "tabctl", "--instance", "marimo", "ls"],
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.addCleanup(cli.__exit__, None, None, None)
+        self.addCleanup(cli.kill)
+        request = read_frame(marimo.stdout)
+        self.assertEqual(request["cmd"], "list")
+        listing = {
+            "windows": [{"id": 1, "focused": True, "incognito": False}],
+            "groups": [],
+            "tabs": [make_raw_tab(3, "http://127.0.0.1:2718/?file=a.py")],
+        }
+        send_frame(
+            marimo, {"id": request["id"], "ok": True, "result": listing}
+        )
+        self.assertEqual(cli.wait(5), 0, cli.stderr.read())
+        self.assertIn(b"?file=a.py", cli.stdout.read())
 
     def test_exits_and_removes_its_socket_when_firefox_lets_go(self):
         host = self.start_host()
@@ -195,6 +234,29 @@ class Host(unittest.TestCase):
         with self.assertRaisesRegex(TabctlError, "did not answer"):
             send_request(self.sock, "list", {})
         self.assertLess(time.monotonic() - start, 6)
+
+
+RUNTIME_ENV = {"XDG_RUNTIME_DIR": "/run/user/1"}
+
+
+class FindSocket(unittest.TestCase):
+    def test_the_default_instance_is_host_sock(self):
+        self.assertEqual(
+            find_socket(RUNTIME_ENV), Path("/run/user/1/tabctl/host.sock")
+        )
+
+    def test_a_name_from_the_caller_or_the_environment(self):
+        named = Path("/run/user/1/tabctl/marimo.sock")
+        self.assertEqual(find_socket(RUNTIME_ENV, "marimo"), named)
+        env = {**RUNTIME_ENV, "TABCTL_INSTANCE": "marimo"}
+        self.assertEqual(find_socket(env), named)
+        self.assertEqual(
+            find_socket(env, "other"), named.with_name("other.sock")
+        )
+
+    def test_refuses_a_name_that_leaves_the_folder(self):
+        with self.assertRaisesRegex(ValueError, "instance name"):
+            find_socket(RUNTIME_ENV, "../x")
 
 
 if __name__ == "__main__":
