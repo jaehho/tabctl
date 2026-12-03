@@ -2,24 +2,42 @@
 
 import json
 import os
+import re
 import socket
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
 REQUEST_TIMEOUT_S = 6.0
+INSTANCE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 
 class TabctlError(Exception):
     """A request that the host or Firefox could not carry out."""
 
 
-def find_socket(environ: Mapping[str, str]) -> Path:
-    """Where the host listens, under XDG_RUNTIME_DIR when it is set."""
+def find_socket(
+    environ: Mapping[str, str], instance: str | None = None
+) -> Path:
+    """Where the host of a Firefox instance listens, under
+    XDG_RUNTIME_DIR when it is set.
+
+    The instance is the one named, else TABCTL_INSTANCE's, which a host
+    inherits from the Firefox that started it. Without a name it is
+    the default instance, at host.sock. Raises ValueError for a name
+    that is not letters, digits, - and _.
+    """
     runtime = environ.get("XDG_RUNTIME_DIR") or (
         Path(tempfile.gettempdir()) / f"tabctl-{os.getuid()}"
     )
-    return Path(runtime) / "tabctl" / "host.sock"
+    name = instance or environ.get("TABCTL_INSTANCE")
+    if not name:
+        return Path(runtime) / "tabctl" / "host.sock"
+    if not INSTANCE_NAME.fullmatch(name):
+        raise ValueError(
+            f"instance name {name!r}: use letters, digits, - and _"
+        )
+    return Path(runtime) / "tabctl" / f"{name}.sock"
 
 
 def send_request(
@@ -39,8 +57,8 @@ def send_request(
             reply_line = sock.makefile("rb").readline()
     except (FileNotFoundError, ConnectionRefusedError):
         raise TabctlError(
-            "Firefox is not connected: is it running, with the tabctl "
-            "extension installed?"
+            f"Firefox is not connected (no host at {path}): is it "
+            "running, with the tabctl extension installed?"
         ) from None
     except TimeoutError:
         raise TabctlError(f"no answer within {timeout:g} s") from None

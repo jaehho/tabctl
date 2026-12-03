@@ -34,6 +34,7 @@ tabctl dedupe --dry-run                    # which duplicate tabs it would close
 tabctl dedupe
 tabctl apply --dry-run                     # what the rules file would change
 tabctl apply
+tabctl --instance marimo ls                # the Firefox started with TABCTL_INSTANCE=marimo
 ```
 
 Colors are blue, cyan, grey, green, orange, pink, purple, red and yellow. Every command takes `--json` and prints Firefox's own records: tabs have `id`, `windowId`, `index`, `groupId` (-1 when in no group), `url`, `title`, `active`, `pinned` and `lastAccessed` (ms since the epoch); groups have `id`, `windowId`, `title`, `color` and `collapsed`. For example, to group every GitHub tab:
@@ -75,7 +76,11 @@ When the extension starts it connects to the native host `dev.jaeho.tabctl` (`ta
 
 The extension also tells the host each time a tab's address changes. The host reads the rules, asks the extension for the tabs and groups, and asks it to group the tabs that moved, one batch at a time, so tabs that open together for a group that is not there yet make one group. If the rules file is broken, the host writes why to Firefox's standard error and leaves the tabs be; `tabctl apply` shows the same error.
 
-Only one host runs per user: a second Firefox profile with the extension gets no host of its own.
+### More than one Firefox
+
+Each Firefox running the extension starts a host of its own, and Firefox passes its environment to the host. A host whose Firefox was started with `TABCTL_INSTANCE=NAME` in its environment listens on `NAME.sock` beside `host.sock`, and `tabctl --instance NAME` (or `TABCTL_INSTANCE=NAME tabctl`) talks to that Firefox. A Firefox started without it is the default instance, on `host.sock`.
+
+Two instances with the same name share one socket, and only the first to connect gets it: the other's host finds the socket taken and exits, and its extension tries again with a growing delay until Firefox suspends its idle background. A name is letters, digits, `-` and `_`.
 
 ## Releasing
 
