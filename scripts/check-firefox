@@ -21,6 +21,8 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import ClassVar
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 FIREFOX = shutil.which("firefox-developer-edition") or shutil.which("firefox")
@@ -40,13 +42,43 @@ PREFS = {
 }
 
 
+# Each page tells the server when its #fragment changes, so a check can
+# tell a jump within the page from a reload, which asks for it again.
+REPORT_HASHCHANGE = """<script>
+addEventListener("hashchange", () => {
+  const report = new URLSearchParams({
+    page: location.pathname + location.search,
+    hash: location.hash,
+    history: history.length,
+  });
+  fetch(`/hashchange?${report}`);
+});
+</script>"""
+
+
 class Page(http.server.BaseHTTPRequestHandler):
-    """Any path: a page titled with that path."""
+    """Any path: a page titled with that path. Every path asked for
+    goes in `loads`, and each report of a hashchange in
+    `hashchanges`."""
+
+    loads: ClassVar[list[str]] = []
+    hashchanges: ClassVar[list[dict]] = []
 
     def do_GET(self):
-        body = f"<title>{self.path}</title>{self.path}".encode()
+        url = urlsplit(self.path)
+        if url.path == "/hashchange":
+            report = {k: v[0] for k, v in parse_qs(url.query).items()}
+            Page.hashchanges.append(report)
+            self.send_response(204)
+            self.end_headers()
+            return
+        Page.loads.append(self.path)
+        body = (
+            f"<title>{self.path}</title>{self.path}{REPORT_HASHCHANGE}"
+        ).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -97,9 +129,8 @@ def write_profile(scratch: Path) -> dict:
     return env
 
 
-def tabctl(env: dict, *args: str) -> dict | list | str:
-    """Run the launcher; its output, parsed when --json is given."""
-    out = subprocess.run(
+def run_tabctl(env: dict, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
         [ROOT / "scripts" / "tabctl-live", *args],
         env=env,
         capture_output=True,
@@ -107,6 +138,11 @@ def tabctl(env: dict, *args: str) -> dict | list | str:
         timeout=20,
         check=False,
     )
+
+
+def tabctl(env: dict, *args: str) -> dict | list | str:
+    """Run the launcher; its output, parsed when --json is given."""
+    out = run_tabctl(env, *args)
     if out.returncode != 0:
         raise AssertionError(f"tabctl {' '.join(args)}: {out.stderr}")
     text = out.stdout.strip()
@@ -141,6 +177,7 @@ def run_checks(env: dict, base: str) -> None:
     wait_for("the host's socket", sock.exists)
     print("ok: Firefox started the host")
     check_open(env, base)
+    check_goto(env, base)
     b, _ = check_groups(env, base)
     check_rules(env, base)
     check_auto(env, base)
@@ -150,14 +187,30 @@ def run_checks(env: dict, base: str) -> None:
     print(tabctl(env, "ls"))
 
 
+NOTEBOOK = "/nb?file=a.py&show-code=true"
+
+
+def wait_for_hashchange(page: str, fragment: str) -> dict:
+    """The report of page's jump to #fragment, once it comes."""
+
+    def report() -> dict | None:
+        return next(
+            (
+                r
+                for r in Page.hashchanges
+                if r["page"] == page and r["hash"] == f"#{fragment}"
+            ),
+            None,
+        )
+
+    wait_for(f"{page} to jump to #{fragment}", report, 10)
+    return report()
+
+
 def check_open(env: dict, base: str) -> None:
-    first = tabctl(
-        env, "open", f"{base}/nb?file=a.py&show-code=true", "--json"
-    )
+    first = tabctl(env, "open", f"{base}{NOTEBOOK}", "--json")
     assert first["created"], first
-    again = tabctl(
-        env, "open", f"{base}/nb?file=a.py&show-code=true", "--json"
-    )
+    again = tabctl(env, "open", f"{base}{NOTEBOOK}", "--json")
     assert not again["created"] and again["tab"]["id"] == first["tab"]["id"]
     loose = tabctl(
         env,
@@ -168,17 +221,61 @@ def check_open(env: dict, base: str) -> None:
         "--json",
     )
     assert not loose["created"] and loose["tab"]["id"] == first["tab"]["id"]
+    assert loose["tab"]["url"] == f"{base}{NOTEBOOK}#cell", loose
+    wait_for_hashchange(NOTEBOOK, "cell")
     local = base.replace("127.0.0.1", "localhost")
-    same_host = tabctl(
-        env, "open", f"{local}/nb?file=a.py&show-code=true", "--json"
-    )
+    same_host = tabctl(env, "open", f"{local}{NOTEBOOK}", "--json")
     assert not same_host["created"], same_host
     assert same_host["tab"]["id"] == first["tab"]["id"], same_host
+    assert same_host["tab"]["url"] == f"{base}{NOTEBOOK}#cell", same_host
     other = tabctl(env, "open", f"{base}/nb?file=b.py", "--json")
     assert other["created"], other
     print(
         "ok: open focuses a matching tab, by address or --match-param, "
-        "with localhost as 127.0.0.1"
+        "with localhost as 127.0.0.1, and sends it to the #fragment"
+    )
+
+
+def check_goto(env: dict, base: str) -> None:
+    """goto sends the notebook tab check_open left to a fragment, on
+    its own address, without a reload, a history entry or making it
+    active; nothing happens without a tab or a fragment."""
+    before = {t["id"]: t for t in tabctl(env, "ls", "--json")["tabs"]}
+    notebook = next(
+        t for t in before.values() if t["url"] == f"{base}{NOTEBOOK}#cell"
+    )
+    active = next(t for t in before.values() if t["active"])
+    assert active["id"] != notebook["id"], before
+    moved = tabctl(
+        env,
+        "goto",
+        f"{base}/nb?file=a.py#cell-2",
+        "--match-param",
+        "file",
+        "--json",
+    )
+    assert moved["tab"]["id"] == notebook["id"], moved
+    assert moved["tab"]["url"] == f"{base}{NOTEBOOK}#cell-2", moved
+    jump = wait_for_hashchange(NOTEBOOK, "cell-2")
+    assert jump["history"] == wait_for_hashchange(NOTEBOOK, "cell")["history"]
+    after = {t["id"]: t for t in tabctl(env, "ls", "--json")["tabs"]}
+    assert not after[notebook["id"]]["active"], after
+    assert after[active["id"]]["active"], after
+    assert Page.loads.count(NOTEBOOK) == 1, Page.loads
+
+    missing = run_tabctl(env, "goto", f"{base}/nowhere#x")
+    assert missing.returncode == 1, missing
+    assert "no tab shows" in missing.stderr, missing
+    bare = run_tabctl(env, "goto", f"{base}{NOTEBOOK}")
+    assert bare.returncode == 2, bare
+    unchanged = {
+        t["id"]: t["url"] for t in tabctl(env, "ls", "--json")["tabs"]
+    }
+    assert unchanged == {i: t["url"] for i, t in after.items()}, unchanged
+    print(
+        "ok: goto sends a tab to the #fragment on its own address, with no "
+        "reload, history entry or activation; no tab or no fragment, "
+        "no change"
     )
 
 
@@ -232,7 +329,7 @@ def check_rules(env: dict, base: str) -> None:
         t["url"].removeprefix(base): titles.get(t["groupId"])
         for t in listing["tabs"]
     }
-    assert by_path["/nb?file=a.py&show-code=true"] == "notebooks", by_path
+    assert by_path[f"{NOTEBOOK}#cell-2"] == "notebooks", by_path
     assert by_path["/nb?file=b.py"] == "notebooks", by_path
     assert by_path["/docs/b"] == by_path["/docs/c"] == "docs", by_path
     assert tabctl(env, "apply") == "nothing to do"
