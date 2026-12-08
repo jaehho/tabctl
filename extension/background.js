@@ -56,6 +56,7 @@ async function receive(port, message) {
 const HANDLERS = {
   list: listAll,
   open: openUrl,
+  goto: gotoUrl,
   group: groupTabs,
   ungroup: ({ tabIds }) => browser.tabs.ungroup(tabIds).then(() => null),
   close: ({ tabIds }) => browser.tabs.remove(tabIds).then(() => null),
@@ -80,14 +81,57 @@ async function listAll() {
   };
 }
 
-// The tab showing url, brought forward, or a new one in the window
-// focused last. With matchParams, a tab matches on the origin, the path
-// and those query parameters, so a page that rewrites the rest of its
-// address is still found; without, on the whole address. Either way the
-// #fragment does not count, and localhost is 127.0.0.1. newTab skips
-// the search.
+// The tab showing url, sent to url's #fragment and brought forward, or
+// a new one in the window focused last. newTab skips the search.
 async function openUrl({ url, matchParams = [], newTab = false }) {
+  const found = newTab ? undefined : await findTab(url, matchParams);
+  if (found) {
+    let address;
+    try {
+      address = await jumpTo(found, url, { loadReplace: false });
+    } finally {
+      // Firefox refuses an extension's load of a file: or about:
+      // address; the tab still comes forward.
+      await browser.tabs.update(found.id, { active: true });
+      await browser.windows.update(found.windowId, { focused: true });
+    }
+    return { tab: describeTab({ ...found, url: address }), created: false };
+  }
+  const windows = await browser.windows.getAll({ windowTypes: ["normal"] });
+  if (windows.length === 0) {
+    const made = await browser.windows.create({ url });
+    return { tab: describeTab(made.tabs[0]), created: true };
+  }
+  const last = await browser.windows.getLastFocused({
+    windowTypes: ["normal"],
+  });
+  const tab = await browser.tabs.create({ url, windowId: last.id });
+  await browser.windows.update(last.id, { focused: true });
+  return { tab: describeTab(tab), created: true };
+}
+
+// The tab showing url, sent to url's #fragment in place of its current
+// history entry, and neither made active nor focused, since it follows
+// the user's work elsewhere; tab is null when no tab shows url.
+async function gotoUrl({ url, matchParams = [] }) {
+  const found = await findTab(url, matchParams);
+  if (!found) {
+    return { tab: null };
+  }
+  const address = await jumpTo(found, url, { loadReplace: true });
+  return { tab: describeTab({ ...found, url: address }) };
+}
+
+// The first tab showing url. With matchParams, a tab matches on the
+// origin, the path and those query parameters, so a page that rewrites
+// the rest of its address is still found; without, on the whole
+// address. Either way the #fragment does not count, and localhost is
+// 127.0.0.1.
+async function findTab(url, matchParams) {
   const want = samePage(url);
+  if (want === null) {
+    throw new Error(`not a URL: ${url}`);
+  }
   const same = (address) => {
     const have = samePage(address);
     if (have === null) {
@@ -104,25 +148,24 @@ async function openUrl({ url, matchParams = [], newTab = false }) {
       )
     );
   };
-  const found = newTab
-    ? undefined
-    : (await browser.tabs.query({})).find((tab) => same(tab.url));
-  if (found) {
-    await browser.tabs.update(found.id, { active: true });
-    await browser.windows.update(found.windowId, { focused: true });
-    return { tab: describeTab(found), created: false };
+  return (await browser.tabs.query({})).find((tab) => same(tab.url));
+}
+
+// Loads tab's own address with url's #fragment and returns the address
+// tab is at. Firefox reloads a page for any load that changes more than
+// the fragment, so url as given (other query parameters, localhost for
+// 127.0.0.1) could reload it, and so could dropping its fragment: when
+// url has none the tab is left alone. The same fragment again does not
+// reload; it scrolls back to it.
+async function jumpTo(tab, url, { loadReplace }) {
+  const { hash } = new URL(url);
+  if (hash === "") {
+    return tab.url;
   }
-  const windows = await browser.windows.getAll({ windowTypes: ["normal"] });
-  if (windows.length === 0) {
-    const made = await browser.windows.create({ url });
-    return { tab: describeTab(made.tabs[0]), created: true };
-  }
-  const last = await browser.windows.getLastFocused({
-    windowTypes: ["normal"],
-  });
-  const tab = await browser.tabs.create({ url, windowId: last.id });
-  await browser.windows.update(last.id, { focused: true });
-  return { tab: describeTab(tab), created: true };
+  const address = new URL(tab.url);
+  address.hash = hash;
+  await browser.tabs.update(tab.id, { url: address.href, loadReplace });
+  return address.href;
 }
 
 // Into groupId, or a new group with these properties in windowId, by

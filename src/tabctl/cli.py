@@ -7,6 +7,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from tabctl import __version__
 from tabctl.client import TabctlError, find_socket, send_request
@@ -27,6 +28,11 @@ from tabctl.rules import (
     step_request,
 )
 from tabctl.stale import find_stale_tabs, format_age, parse_age
+
+# Firefox drops these from both ends of an address, as the WHATWG URL
+# standard says; urlsplit drops them only from the start, so "URL# "
+# would have a fragment here and none in Firefox.
+C0_CONTROL_OR_SPACE = "".join(map(chr, range(0x21)))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -53,18 +59,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="bring the tab showing URL forward, or open it in a new tab",
     )
     open_.add_argument("url")
-    open_.add_argument(
-        "--match-param",
-        action="append",
-        default=[],
-        metavar="NAME",
-        help="match a tab on origin, path and this query parameter "
-        "(repeatable) instead of the whole address",
-    )
+    add_match_param(open_)
     open_.add_argument(
         "--new", action="store_true", help="always open a new tab"
     )
     add_json(open_)
+
+    goto = sub.add_parser(
+        "goto",
+        help="send the tab showing URL to URL's #fragment, "
+        "without bringing it forward",
+    )
+    goto.add_argument("url", type=url_with_fragment)
+    add_match_param(goto)
+    add_json(goto)
 
     group = sub.add_parser(
         "group", help="put tabs in a new group, or in GROUP_ID with --into"
@@ -121,6 +129,25 @@ def build_parser() -> argparse.ArgumentParser:
     host = sub.add_parser("native-host", help=argparse.SUPPRESS)
     host.add_argument("firefox_args", nargs="*")
     return parser
+
+
+def url_with_fragment(url: str) -> str:
+    """url, refused when it has no #fragment: goto moves only within a
+    page, since any other change of address reloads it."""
+    if not urlsplit(url.rstrip(C0_CONTROL_OR_SPACE)).fragment:
+        raise argparse.ArgumentTypeError(f"{url} has no #fragment")
+    return url
+
+
+def add_match_param(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--match-param",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="match a tab on origin, path and this query parameter "
+        "(repeatable) instead of the whole address",
+    )
 
 
 def add_json(parser: argparse.ArgumentParser) -> None:
@@ -198,6 +225,15 @@ def run_command(args: argparse.Namespace, socket_path: Path) -> int:
         )
         verb = "opened" if result["created"] else "focused"
         emit(args, result, f"{verb} tab {result['tab']['id']}")
+    elif args.command == "goto":
+        result = ask(
+            "goto", {"url": args.url, "matchParams": args.match_param}
+        )
+        tab = result["tab"]
+        if tab is None:
+            raise TabctlError(f"no tab shows {args.url}")
+        fragment = urlsplit(tab["url"]).fragment
+        emit(args, result, f"tab {tab['id']} at #{fragment}")
     elif args.command == "group":
         request = {"tabIds": args.tab_ids, **looks_args(args)}
         if args.into is not None:

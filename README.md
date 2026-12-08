@@ -23,6 +23,7 @@ tabctl ls                                  # windows, groups and tabs, with tab 
 tabctl open URL                            # bring forward the tab showing URL, or open it in a new tab
 tabctl open URL --match-param file         # ... matching on origin, path and the `file` query parameter
 tabctl open URL --new                      # always a new tab
+tabctl goto URL#cell-3 --match-param file  # send the tab showing URL to #cell-3, leaving it in the background
 tabctl group 12 14 --title docs --color green
 tabctl group 15 --into 1795208833552005    # into an existing group
 tabctl ungroup 12 14
@@ -44,6 +45,10 @@ tabctl ls --json | jq '.tabs[] | select(.url | startswith("https://github.com/")
 ```
 
 `open` without `--match-param` matches a tab on its whole address. With it, a page that rewrites the rest of its address is still found: a marimo notebook is the same notebook whatever its other query parameters. Either way the `#fragment` does not count, and `localhost` and `127.0.0.1` are the same host.
+
+When URL has a `#fragment`, the tab `open` finds goes there too: it loads its own address with that fragment, so the page scrolls to it without a reload (a page that routes on `hashchange` gets one when the fragment differs from the tab's), and the tab keeps its own query parameters. Firefox would reload the page for any other change of address, so without a fragment the tab's address stays as it is. Firefox does not let an extension load a `file:` or `about:` address, so for such a tab `open` brings it forward and fails with Firefox's reason.
+
+`goto URL` sends the tab it finds, matched as `open` matches, to URL's `#fragment` the same way, but leaves it in the background: it does not make the tab active or focus its window, and the jump takes the place of the tab's current history entry instead of adding one. It is for following work done elsewhere, such as scrolling a notebook to the cell under an editor's cursor. A URL without a fragment is refused (exit status 2), and when no tab shows URL nothing changes and the exit status is 1.
 
 `close --older-than AGE` closes every tab you have not used for AGE (`30m`, `12h`, `7d`, `2w`): Firefox counts a tab as used until you leave it, and a tab you never looked at from when it opened. The tab on show in each window is in use, and pinned tabs are never closed; tabs in groups are not spared, so pin what you want kept. With `--dry-run` it lists each tab with how long it has gone unused.
 
