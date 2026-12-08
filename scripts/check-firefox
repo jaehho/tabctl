@@ -212,6 +212,8 @@ def check_open(env: dict, base: str) -> None:
     assert first["created"], first
     again = tabctl(env, "open", f"{base}{NOTEBOOK}", "--json")
     assert not again["created"] and again["tab"]["id"] == first["tab"]["id"]
+    other = tabctl(env, "open", f"{base}/nb?file=b.py", "--json")
+    assert other["created"], other
     loose = tabctl(
         env,
         "open",
@@ -222,14 +224,16 @@ def check_open(env: dict, base: str) -> None:
     )
     assert not loose["created"] and loose["tab"]["id"] == first["tab"]["id"]
     assert loose["tab"]["url"] == f"{base}{NOTEBOOK}#cell", loose
-    wait_for_hashchange(NOTEBOOK, "cell")
+    jump = wait_for_hashchange(NOTEBOOK, "cell")
+    assert jump["history"] == "2", ("a history entry for the jump", jump)
+    listing = tabctl(env, "ls", "--json")
+    shown = {t["id"] for t in listing["tabs"] if t["active"]}
+    assert shown == {first["tab"]["id"]}, shown
     local = base.replace("127.0.0.1", "localhost")
     same_host = tabctl(env, "open", f"{local}{NOTEBOOK}", "--json")
     assert not same_host["created"], same_host
     assert same_host["tab"]["id"] == first["tab"]["id"], same_host
     assert same_host["tab"]["url"] == f"{base}{NOTEBOOK}#cell", same_host
-    other = tabctl(env, "open", f"{base}/nb?file=b.py", "--json")
-    assert other["created"], other
     print(
         "ok: open focuses a matching tab, by address or --match-param, "
         "with localhost as 127.0.0.1, and sends it to the #fragment"
@@ -240,6 +244,7 @@ def check_goto(env: dict, base: str) -> None:
     """goto sends the notebook tab check_open left to a fragment, on
     its own address, without a reload, a history entry or making it
     active; nothing happens without a tab or a fragment."""
+    tabctl(env, "open", f"{base}/nb?file=b.py")
     before = {t["id"]: t for t in tabctl(env, "ls", "--json")["tabs"]}
     notebook = next(
         t for t in before.values() if t["url"] == f"{base}{NOTEBOOK}#cell"
@@ -257,7 +262,8 @@ def check_goto(env: dict, base: str) -> None:
     assert moved["tab"]["id"] == notebook["id"], moved
     assert moved["tab"]["url"] == f"{base}{NOTEBOOK}#cell-2", moved
     jump = wait_for_hashchange(NOTEBOOK, "cell-2")
-    assert jump["history"] == wait_for_hashchange(NOTEBOOK, "cell")["history"]
+    opened = wait_for_hashchange(NOTEBOOK, "cell")
+    assert jump["history"] == opened["history"], ("no history entry", jump)
     after = {t["id"]: t for t in tabctl(env, "ls", "--json")["tabs"]}
     assert not after[notebook["id"]]["active"], after
     assert after[active["id"]]["active"], after

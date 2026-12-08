@@ -29,6 +29,11 @@ from tabctl.rules import (
 )
 from tabctl.stale import find_stale_tabs, format_age, parse_age
 
+# Firefox drops these from both ends of an address, as the WHATWG URL
+# standard says; urlsplit drops them only from the start, so "URL# "
+# would have a fragment here and none in Firefox.
+C0_CONTROL_OR_SPACE = "".join(map(chr, range(0x21)))
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -129,7 +134,7 @@ def build_parser() -> argparse.ArgumentParser:
 def url_with_fragment(url: str) -> str:
     """url, refused when it has no #fragment: goto moves only within a
     page, since any other change of address reloads it."""
-    if not urlsplit(url).fragment:
+    if not urlsplit(url.rstrip(C0_CONTROL_OR_SPACE)).fragment:
         raise argparse.ArgumentTypeError(f"{url} has no #fragment")
     return url
 

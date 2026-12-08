@@ -86,9 +86,15 @@ async function listAll() {
 async function openUrl({ url, matchParams = [], newTab = false }) {
   const found = newTab ? undefined : await findTab(url, matchParams);
   if (found) {
-    const address = await jumpTo(found, url, { loadReplace: false });
-    await browser.tabs.update(found.id, { active: true });
-    await browser.windows.update(found.windowId, { focused: true });
+    let address;
+    try {
+      address = await jumpTo(found, url, { loadReplace: false });
+    } finally {
+      // Firefox refuses an extension's load of a file: or about:
+      // address; the tab still comes forward.
+      await browser.tabs.update(found.id, { active: true });
+      await browser.windows.update(found.windowId, { focused: true });
+    }
     return { tab: describeTab({ ...found, url: address }), created: false };
   }
   const windows = await browser.windows.getAll({ windowTypes: ["normal"] });
@@ -123,6 +129,9 @@ async function gotoUrl({ url, matchParams = [] }) {
 // 127.0.0.1.
 async function findTab(url, matchParams) {
   const want = samePage(url);
+  if (want === null) {
+    throw new Error(`not a URL: ${url}`);
+  }
   const same = (address) => {
     const have = samePage(address);
     if (have === null) {
