@@ -63,6 +63,12 @@ def build_parser() -> argparse.ArgumentParser:
     open_.add_argument(
         "--new", action="store_true", help="always open a new tab"
     )
+    open_.add_argument(
+        "--window-per-origin",
+        action="store_true",
+        help="open a new tab in the window showing URL's origin, else in "
+        "a new window, and start that window's title with the origin's host",
+    )
     add_json(open_)
 
     goto = sub.add_parser(
@@ -221,8 +227,15 @@ def run_command(args: argparse.Namespace, socket_path: Path) -> int:
                 "url": args.url,
                 "matchParams": args.match_param,
                 "newTab": args.new,
+                "perOrigin": args.window_per_origin,
             },
         )
+        if args.window_per_origin and "titlePreface" not in result:
+            print(
+                "tabctl: the extension is older than --window-per-origin, "
+                "so the tab went to the window focused last",
+                file=sys.stderr,
+            )
         verb = "opened" if result["created"] else "focused"
         emit(args, result, f"{verb} tab {result['tab']['id']}")
     elif args.command == "goto":
