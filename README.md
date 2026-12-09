@@ -23,6 +23,7 @@ tabctl ls                                  # windows, groups and tabs, with tab 
 tabctl open URL                            # bring forward the tab showing URL, or open it in a new tab
 tabctl open URL --match-param file         # ... matching on origin, path and the `file` query parameter
 tabctl open URL --new                      # always a new tab
+tabctl open URL --window-per-origin        # a new tab goes to the window of URL's origin, else a new window
 tabctl goto URL#cell-3 --match-param file  # send the tab showing URL to #cell-3, leaving it in the background
 tabctl group 12 14 --title docs --color green
 tabctl group 15 --into 1795208833552005    # into an existing group
@@ -38,7 +39,7 @@ tabctl apply
 tabctl --instance marimo ls                # the Firefox started with TABCTL_INSTANCE=marimo
 ```
 
-Colors are blue, cyan, grey, green, orange, pink, purple, red and yellow. Every command takes `--json` and prints Firefox's own records: tabs have `id`, `windowId`, `index`, `groupId` (-1 when in no group), `url`, `title`, `active`, `pinned` and `lastAccessed` (ms since the epoch); groups have `id`, `windowId`, `title`, `color` and `collapsed`. For example, to group every GitHub tab:
+Colors are blue, cyan, grey, green, orange, pink, purple, red and yellow. Every command takes `--json` and prints Firefox's own records: tabs have `id`, `windowId`, `index`, `groupId` (-1 when in no group), `url`, `title`, `active`, `pinned` and `lastAccessed` (ms since the epoch); groups have `id`, `windowId`, `title`, `color` and `collapsed`; windows have `id`, `focused`, `incognito` and `title`. For example, to group every GitHub tab:
 
 ```sh
 tabctl ls --json | jq '.tabs[] | select(.url | startswith("https://github.com/")) | .id' | xargs tabctl group --title github --color purple
@@ -47,6 +48,8 @@ tabctl ls --json | jq '.tabs[] | select(.url | startswith("https://github.com/")
 `open` without `--match-param` matches a tab on its whole address. With it, a page that rewrites the rest of its address is still found: a marimo notebook is the same notebook whatever its other query parameters. Either way the `#fragment` does not count, and `localhost` and `127.0.0.1` are the same host.
 
 When URL has a `#fragment`, the tab `open` finds goes there too: it loads its own address with that fragment, so the page scrolls to it without a reload (a page that routes on `hashchange` gets one when the fragment differs from the tab's), and the tab keeps its own query parameters. Firefox would reload the page for any other change of address, so without a fragment the tab's address stays as it is. Firefox does not let an extension load a `file:` or `about:` address, so for such a tab `open` brings it forward and fails with Firefox's reason.
+
+`open --window-per-origin` keeps one window per origin, such as one per local server: a tab it does not find opens in the window that already shows a page of URL's origin (of several, the one whose tab was used last), else in a new window, rather than in the window focused last. The window the tab ends up in, found or new, gets a title that starts with the origin's host, `127.0.0.1:2718 — `, so a window manager can tell such windows apart, and `--json` gives that start as `titlePreface` (null without the option). A URL with no origin of its own (`file:`, `about:`, `data:`) goes to the window focused last, with no title prefix.
 
 `goto URL` sends the tab it finds, matched as `open` matches, to URL's `#fragment` the same way, but leaves it in the background: it does not make the tab active or focus its window, and the jump takes the place of the tab's current history entry instead of adding one. It is for following work done elsewhere, such as scrolling a notebook to the cell under an editor's cursor. A URL without a fragment is refused (exit status 2), and when no tab shows URL nothing changes and the exit status is 1.
 

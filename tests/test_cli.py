@@ -4,7 +4,7 @@ import io
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from tabctl.cli import main
@@ -25,3 +25,23 @@ class Goto(unittest.TestCase):
                 main(["goto", url])
             self.assertEqual(exited.exception.code, 2)
             self.assertIn("no #fragment", err.getvalue())
+
+
+class WindowPerOrigin(unittest.TestCase):
+    def test_says_when_the_extension_ignored_it(self):
+        """An extension before --window-per-origin answers without
+        titlePreface and has put the tab in the window focused last."""
+        tab = {"id": 5, "windowId": 1}
+        for result, warned in (
+            ({"tab": tab, "created": True}, True),
+            ({"tab": tab, "created": True, "titlePreface": "h — "}, False),
+        ):
+            with (
+                self.subTest(result=result),
+                mock.patch("tabctl.cli.send_request", return_value=result),
+                redirect_stderr(io.StringIO()) as err,
+                redirect_stdout(io.StringIO()),
+            ):
+                code = main(["open", "http://x/", "--window-per-origin"])
+            self.assertEqual(code, 0)
+            self.assertEqual("older than" in err.getvalue(), warned)

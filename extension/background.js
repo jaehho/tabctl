@@ -75,6 +75,7 @@ async function listAll() {
       id: w.id,
       focused: w.focused,
       incognito: w.incognito,
+      title: w.title ?? "",
     })),
     groups: groups.map(describeGroup),
     tabs: tabs.map(describeTab),
@@ -82,32 +83,96 @@ async function listAll() {
 }
 
 // The tab showing url, sent to url's #fragment and brought forward, or
-// a new one in the window focused last. newTab skips the search.
-async function openUrl({ url, matchParams = [], newTab = false }) {
+// a new one in the window focused last. newTab skips the search. With
+// perOrigin a new tab goes instead to the window already showing url's
+// origin, else to a new window, and the tab's window gets a title that
+// starts with the origin's host, so a window manager can tell such
+// windows apart; titlePreface is that start, null without perOrigin or
+// for a URL with no origin of its own (file:, about:, data:).
+async function openUrl({
+  url,
+  matchParams = [],
+  newTab = false,
+  perOrigin = false,
+}) {
+  const origin = perOrigin ? originOf(url) : null;
   const found = newTab ? undefined : await findTab(url, matchParams);
-  if (found) {
-    let address;
-    try {
-      address = await jumpTo(found, url, { loadReplace: false });
-    } finally {
-      // Firefox refuses an extension's load of a file: or about:
-      // address; the tab still comes forward.
-      await browser.tabs.update(found.id, { active: true });
-      await browser.windows.update(found.windowId, { focused: true });
-    }
-    return { tab: describeTab({ ...found, url: address }), created: false };
+  const opened = found
+    ? await bringForward(found, url)
+    : await openTab(url, origin);
+  if (origin === null) {
+    return { ...opened, titlePreface: null };
   }
-  const windows = await browser.windows.getAll({ windowTypes: ["normal"] });
-  if (windows.length === 0) {
+  const titlePreface = `${origin.host} — `;
+  await browser.windows.update(opened.tab.windowId, { titlePreface });
+  return { ...opened, titlePreface };
+}
+
+async function bringForward(found, url) {
+  let address;
+  try {
+    address = await jumpTo(found, url, { loadReplace: false });
+  } finally {
+    // Firefox refuses an extension's load of a file: or about:
+    // address; the tab still comes forward.
+    await browser.tabs.update(found.id, { active: true });
+    await browser.windows.update(found.windowId, { focused: true });
+  }
+  return { tab: describeTab({ ...found, url: address }), created: false };
+}
+
+// A new tab at url, in the window showing origin when origin is given,
+// else in the window focused last; in a new window when there is no
+// such window.
+async function openTab(url, origin) {
+  const windowId =
+    origin === null ? await lastFocusedWindow() : await windowShowing(origin);
+  if (windowId === undefined) {
     const made = await browser.windows.create({ url });
     return { tab: describeTab(made.tabs[0]), created: true };
+  }
+  const tab = await browser.tabs.create({ url, windowId });
+  await browser.windows.update(windowId, { focused: true });
+  return { tab: describeTab(tab), created: true };
+}
+
+async function lastFocusedWindow() {
+  const windows = await browser.windows.getAll({ windowTypes: ["normal"] });
+  if (windows.length === 0) {
+    return undefined;
   }
   const last = await browser.windows.getLastFocused({
     windowTypes: ["normal"],
   });
-  const tab = await browser.tabs.create({ url, windowId: last.id });
-  await browser.windows.update(last.id, { focused: true });
-  return { tab: describeTab(tab), created: true };
+  return last.id;
+}
+
+// The window of the tab used last among those showing a page of
+// origin; undefined when no tab does.
+async function windowShowing(origin) {
+  const tabs = await browser.tabs.query({ windowType: "normal" });
+  const latest = tabs
+    .filter((tab) => samePage(tab.url)?.origin === origin.origin)
+    .reduce(
+      (best, tab) =>
+        best === undefined || tab.lastAccessed > best.lastAccessed
+          ? tab
+          : best,
+      undefined,
+    );
+  return latest?.windowId;
+}
+
+// url's origin and host with a loopback host written 127.0.0.1; null
+// when url has no origin of its own.
+function originOf(url) {
+  const page = samePage(url);
+  if (page === null) {
+    throw new Error(`not a URL: ${url}`);
+  }
+  return page.origin === "null"
+    ? null
+    : { origin: page.origin, host: page.host };
 }
 
 // The tab showing url, sent to url's #fragment in place of its current

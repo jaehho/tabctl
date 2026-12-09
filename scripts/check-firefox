@@ -172,7 +172,7 @@ def wait_for(what: str, check, timeout: float = 30) -> None:
     raise AssertionError(f"timed out waiting for {what}")
 
 
-def run_checks(env: dict, base: str) -> None:
+def run_checks(env: dict, base: str, other: str) -> None:
     sock = Path(env["XDG_RUNTIME_DIR"]) / "tabctl" / "host.sock"
     wait_for("the host's socket", sock.exists)
     print("ok: Firefox started the host")
@@ -183,6 +183,7 @@ def run_checks(env: dict, base: str) -> None:
     check_auto(env, base)
     check_close_and_dedupe(env, base, b)
     check_stale(env, base)
+    check_window_per_origin(env, base, other)
     check_idle(env)
     print(tabctl(env, "ls"))
 
@@ -211,7 +212,10 @@ def check_open(env: dict, base: str) -> None:
     first = tabctl(env, "open", f"{base}{NOTEBOOK}", "--json")
     assert first["created"], first
     again = tabctl(env, "open", f"{base}{NOTEBOOK}", "--json")
-    assert not again["created"] and again["tab"]["id"] == first["tab"]["id"]
+    assert not again["created"] and again["tab"]["id"] == first["tab"]["id"], (
+        first,
+        again,
+    )
     other = tabctl(env, "open", f"{base}/nb?file=b.py", "--json")
     assert other["created"], other
     loose = tabctl(
@@ -445,6 +449,64 @@ def check_stale(env: dict, base: str) -> None:
     print("ok: close --older-than closes tabs left before the cutoff")
 
 
+def check_window_per_origin(env: dict, base: str, other: str) -> None:
+    """With --window-per-origin a new tab goes to the window showing its
+    origin, not the window focused last, or to a new window, and the
+    window's title starts with the origin's host; goto finds a tab in
+    any window."""
+    windows = {w["id"] for w in tabctl(env, "ls", "--json")["windows"]}
+    assert len(windows) == 1, windows
+    (home,) = windows
+    plain = tabctl(env, "open", f"{base}/plain", "--json")
+    assert plain["titlePreface"] is None, plain
+
+    def per_origin(url: str, *more: str) -> dict:
+        return tabctl(env, "open", url, "--window-per-origin", *more, "--json")
+
+    apart = per_origin(f"{other}/nb?file=x.py")
+    assert apart["created"] and apart["tab"]["windowId"] not in windows, apart
+    away = apart["tab"]["windowId"]
+    host, other_host = urlsplit(base).netloc, urlsplit(other).netloc
+    assert apart["titlePreface"] == f"{other_host} — ", apart
+    back = per_origin(f"{base}/nb?file=c.py")
+    assert back["created"] and back["tab"]["windowId"] == home, back
+    assert back["titlePreface"] == f"{host} — ", back
+    local = other.replace("127.0.0.1", "localhost")
+    same = per_origin(f"{local}/nb?file=y.py")
+    assert same["created"] and same["tab"]["windowId"] == away, same
+    assert same["titlePreface"] == f"{other_host} — ", same
+    found = per_origin(f"{base}/nb?file=c.py&x=1", "--match-param", "file")
+    assert not found["created"], found
+    assert found["tab"]["id"] == back["tab"]["id"], found
+
+    def titles() -> dict[int, str]:
+        return {
+            w["id"]: w["title"] for w in tabctl(env, "ls", "--json")["windows"]
+        }
+
+    wait_for(
+        "window titles to start with their origin's host",
+        lambda: (
+            titles().get(home, "").startswith(f"{host} — ")
+            and titles().get(away, "").startswith(f"{other_host} — ")
+        ),
+        10,
+    )
+    moved = tabctl(
+        env,
+        "goto",
+        f"{local}/nb?file=x.py#cell-1",
+        "--match-param",
+        "file",
+        "--json",
+    )
+    assert moved["tab"]["id"] == apart["tab"]["id"], moved
+    print(
+        "ok: open --window-per-origin keeps a window per origin, "
+        "localhost as 127.0.0.1, with the host at the start of its title"
+    )
+
+
 def check_idle(env: dict) -> None:
     hosts = find_hosts(env)
     assert len(hosts) == 1, hosts
@@ -467,6 +529,9 @@ def main() -> int:
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_address[1]}"
+    other_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+    threading.Thread(target=other_server.serve_forever, daemon=True).start()
+    other = f"http://127.0.0.1:{other_server.server_address[1]}"
     log = (scratch / "firefox.log").open("w")
     firefox = subprocess.Popen(
         [
@@ -483,7 +548,7 @@ def main() -> int:
         start_new_session=True,
     )
     try:
-        run_checks(env, base)
+        run_checks(env, base, other)
     except AssertionError as error:
         print(f"FAIL: {error}\nFirefox's log: {scratch / 'firefox.log'}")
         keep = True
@@ -492,6 +557,7 @@ def main() -> int:
         os.killpg(firefox.pid, signal.SIGTERM)
         firefox.wait(timeout=30)
         server.shutdown()
+        other_server.shutdown()
         sock = Path(env["XDG_RUNTIME_DIR"]) / "tabctl" / "host.sock"
         if sock.exists():
             print("note: the host's socket outlived Firefox")
