@@ -212,7 +212,10 @@ def check_open(env: dict, base: str) -> None:
     first = tabctl(env, "open", f"{base}{NOTEBOOK}", "--json")
     assert first["created"], first
     again = tabctl(env, "open", f"{base}{NOTEBOOK}", "--json")
-    assert not again["created"] and again["tab"]["id"] == first["tab"]["id"]
+    assert not again["created"] and again["tab"]["id"] == first["tab"]["id"], (
+        first,
+        again,
+    )
     other = tabctl(env, "open", f"{base}/nb?file=b.py", "--json")
     assert other["created"], other
     loose = tabctl(
