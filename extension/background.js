@@ -25,16 +25,68 @@ function connect() {
   });
 }
 
+// Firefox reports a tab that open has just made at about:blank until
+// its page arrives; until then this holds, by tab id, the address the
+// tab was opened at, so the next open or goto finds it. A load that
+// ends without a page (a 204, a stopped load) ends it too.
+const opening = new Map();
+// The #fragment a later open or goto asked of such a tab, by tab id, as
+// {page, hash, loadReplace}: loading it before the page arrives would
+// start the load again, so it waits for the page to finish loading, and
+// is dropped if the tab has gone to another page (origin and path: a
+// page may rewrite its query as it loads, as marimo does).
+const jumps = new Map();
+
 browser.tabs.onUpdated.addListener(
-  (tabId) => {
+  (tabId, { url, status }, tab) => {
+    if (url !== undefined && url !== "about:blank") {
+      opening.delete(tabId);
+    }
+    if (status === "complete") {
+      opening.delete(tabId);
+      const jump = jumps.get(tabId);
+      jumps.delete(tabId);
+      if (jump && tab.url !== "about:blank" && pageOf(tab.url) === jump.page) {
+        const address = new URL(tab.url);
+        address.hash = jump.hash;
+        browser.tabs
+          .update(tabId, { url: address.href, loadReplace: jump.loadReplace })
+          .catch((error) => console.warn("tabctl: cannot jump:", error.message));
+      }
+    }
+    if (url === undefined) {
+      return;
+    }
     try {
       port?.postMessage({ event: "url", tabId });
     } catch (error) {
       console.warn("tabctl: cannot tell the host:", error.message);
     }
   },
-  { properties: ["url"] },
+  { properties: ["url", "status"] },
 );
+browser.tabs.onRemoved.addListener((tabId) => {
+  opening.delete(tabId);
+  jumps.delete(tabId);
+});
+
+// windows.create answers once its window is up, by when a quick page
+// may already be there.
+function rememberOpening(tab, url) {
+  if (tab.url === "about:blank") {
+    opening.set(tab.id, new URL(url).href);
+  }
+}
+
+function pageOf(url) {
+  const { origin, pathname } = new URL(url);
+  return origin + pathname;
+}
+
+// The address tab shows, or is about to show when open made it.
+function addressOf(tab) {
+  return tab.url === "about:blank" ? (opening.get(tab.id) ?? tab.url) : tab.url;
+}
 
 async function receive(port, message) {
   if (message.hello !== undefined) {
@@ -55,14 +107,37 @@ async function receive(port, message) {
 
 const HANDLERS = {
   list: listAll,
-  open: openUrl,
-  goto: gotoUrl,
+  open: oneAtATime(openUrl),
+  goto: oneAtATime(gotoUrl),
   group: groupTabs,
   ungroup: ({ tabIds }) => browser.tabs.ungroup(tabIds).then(() => null),
   close: ({ tabIds }) => browser.tabs.remove(tabIds).then(() => null),
   "edit-group": ({ groupId, ...properties }) =>
     browser.tabGroups.update(groupId, defined(properties)).then(describeGroup),
 };
+
+// How long a oneAtATime call may hold up the next one: under the host's
+// reply timeout (REPLY_TIMEOUT_S, 4 s, in src/tabctl/host.py), so a call
+// that never settles delays each later one by this much in turn instead
+// of holding them all up.
+const QUEUE_WAIT_MS = 3000;
+
+// handler, run after every earlier call of a oneAtATime handler has
+// settled: an open looks for its tab before it makes one, so two opens
+// at once would otherwise each find none and make a tab or a window.
+let queue = Promise.resolve();
+function oneAtATime(handler) {
+  return (args) => {
+    const run = queue.then(() => handler(args));
+    queue = queue.then(() =>
+      Promise.race([
+        run.catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, QUEUE_WAIT_MS)),
+      ]),
+    );
+    return run;
+  };
+}
 
 async function listAll() {
   const [windows, groups, tabs] = await Promise.all([
@@ -129,9 +204,11 @@ async function openTab(url, origin) {
     origin === null ? await lastFocusedWindow() : await windowShowing(origin);
   if (windowId === undefined) {
     const made = await browser.windows.create({ url });
+    rememberOpening(made.tabs[0], url);
     return { tab: describeTab(made.tabs[0]), created: true };
   }
   const tab = await browser.tabs.create({ url, windowId });
+  rememberOpening(tab, url);
   await browser.windows.update(windowId, { focused: true });
   return { tab: describeTab(tab), created: true };
 }
@@ -152,7 +229,7 @@ async function lastFocusedWindow() {
 async function windowShowing(origin) {
   const tabs = await browser.tabs.query({ windowType: "normal" });
   const latest = tabs
-    .filter((tab) => samePage(tab.url)?.origin === origin.origin)
+    .filter((tab) => samePage(addressOf(tab))?.origin === origin.origin)
     .reduce(
       (best, tab) =>
         best === undefined || tab.lastAccessed > best.lastAccessed
@@ -213,7 +290,10 @@ async function findTab(url, matchParams) {
       )
     );
   };
-  return (await browser.tabs.query({})).find((tab) => same(tab.url));
+  const found = (await browser.tabs.query({})).find((tab) =>
+    same(addressOf(tab)),
+  );
+  return found && { ...found, url: addressOf(found), loading: opening.has(found.id) };
 }
 
 // Loads tab's own address with url's #fragment and returns the address
@@ -221,7 +301,8 @@ async function findTab(url, matchParams) {
 // the fragment, so url as given (other query parameters, localhost for
 // 127.0.0.1) could reload it, and so could dropping its fragment: when
 // url has none the tab is left alone. The same fragment again does not
-// reload; it scrolls back to it.
+// reload; it scrolls back to it. A tab open made that is still loading
+// gets the fragment once its page has loaded (see jumps).
 async function jumpTo(tab, url, { loadReplace }) {
   const { hash } = new URL(url);
   if (hash === "") {
@@ -229,6 +310,10 @@ async function jumpTo(tab, url, { loadReplace }) {
   }
   const address = new URL(tab.url);
   address.hash = hash;
+  if (tab.loading) {
+    jumps.set(tab.id, { page: pageOf(tab.url), hash, loadReplace });
+    return address.href;
+  }
   await browser.tabs.update(tab.id, { url: address.href, loadReplace });
   return address.href;
 }

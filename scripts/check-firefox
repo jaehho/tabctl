@@ -10,6 +10,7 @@ in the profile, and the host is this checkout's scripts/tabctl-live.
 Usage: scripts/check-firefox [--keep]   (--keep leaves the scratch dir)
 """
 
+import contextlib
 import http.server
 import json
 import os
@@ -27,6 +28,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 FIREFOX = shutil.which("firefox-developer-edition") or shutil.which("firefox")
 IDLE_MS = 2000
+HOLD_MAX_S = 20  # the longest a held /slow/ page waits to answer
 PREFS = {
     "xpinstall.signatures.required": False,
     "extensions.autoDisableScopes": 0,
@@ -57,12 +59,15 @@ addEventListener("hashchange", () => {
 
 
 class Page(http.server.BaseHTTPRequestHandler):
-    """Any path: a page titled with that path. Every path asked for
-    goes in `loads`, and each report of a hashchange in
-    `hashchanges`."""
+    """Any path: a page titled with that path, except /empty, which
+    answers 204 No Content; a path under /slow/
+    answers only while `answer_slow` is set, which a check clears to
+    keep a tab loading. Every path asked for goes in `loads`, and each
+    report of a hashchange in `hashchanges`."""
 
     loads: ClassVar[list[str]] = []
     hashchanges: ClassVar[list[dict]] = []
+    answer_slow: ClassVar[threading.Event] = threading.Event()
 
     def do_GET(self):
         url = urlsplit(self.path)
@@ -73,6 +78,12 @@ class Page(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         Page.loads.append(self.path)
+        if url.path.startswith("/slow/"):
+            Page.answer_slow.wait(HOLD_MAX_S)
+        if url.path == "/empty":
+            self.send_response(204)
+            self.end_headers()
+            return
         body = (
             f"<title>{self.path}</title>{self.path}{REPORT_HASHCHANGE}"
         ).encode()
@@ -82,6 +93,12 @@ class Page(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def handle(self):
+        # A check may load another address in a tab before its /slow/
+        # page has answered, which closes the connection.
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            super().handle()
 
     def log_message(self, *_):
         pass
@@ -172,7 +189,7 @@ def wait_for(what: str, check, timeout: float = 30) -> None:
     raise AssertionError(f"timed out waiting for {what}")
 
 
-def run_checks(env: dict, base: str, other: str) -> None:
+def run_checks(env: dict, base: str, other: str, *fresh: str) -> None:
     sock = Path(env["XDG_RUNTIME_DIR"]) / "tabctl" / "host.sock"
     wait_for("the host's socket", sock.exists)
     print("ok: Firefox started the host")
@@ -184,6 +201,8 @@ def run_checks(env: dict, base: str, other: str) -> None:
     check_close_and_dedupe(env, base, b)
     check_stale(env, base)
     check_window_per_origin(env, base, other)
+    check_open_while_loading(env, base, fresh[0])
+    check_open_at_once(env, base, fresh[1])
     check_idle(env)
     print(tabctl(env, "ls"))
 
@@ -507,6 +526,98 @@ def check_window_per_origin(env: dict, base: str, other: str) -> None:
     )
 
 
+@contextlib.contextmanager
+def slow_pages_held():
+    """/slow/ pages answer only once the block is done, so a tab open
+    makes for one is still loading, at about:blank, inside it."""
+    Page.answer_slow.clear()
+    try:
+        yield
+    finally:
+        Page.answer_slow.set()
+
+
+def check_open_while_loading(env: dict, base: str, fresh: str) -> None:
+    """open and goto find a tab open has just made while Firefox still
+    reports it at about:blank, and so does --window-per-origin find its
+    window; goto's #fragment waits for the page instead of starting its
+    load again."""
+    url = f"{base}/slow/a"
+
+    def per_origin(path: str) -> dict:
+        return tabctl(
+            env, "open", fresh + path, "--window-per-origin", "--json"
+        )
+
+    with slow_pages_held():
+        first = tabctl(env, "open", url, "--json")
+        assert first["tab"]["url"] == "about:blank", first
+        again = tabctl(env, "open", url, "--json")
+        assert not again["created"], (first, again)
+        assert again["tab"]["id"] == first["tab"]["id"], (first, again)
+        assert again["tab"]["url"] == url, again
+        moved = tabctl(env, "goto", f"{url}#x", "--json")
+        assert moved["tab"]["id"] == first["tab"]["id"], moved
+        assert moved["tab"]["url"] == f"{url}#x", moved
+        one, two = per_origin("/slow/p"), per_origin("/slow/q")
+        assert two["tab"]["windowId"] == one["tab"]["windowId"], (one, two)
+    wait_for_hashchange("/slow/a", "x")
+    assert Page.loads.count("/slow/a") == 1, ("a second load", Page.loads)
+    # A load that brings no page leaves the tab at about:blank for good,
+    # and showing nothing, it is not the URL's tab.
+    empty = tabctl(env, "open", f"{base}/empty", "--json")
+    wait_for("the 204", lambda: "/empty" in Page.loads)
+    time.sleep(1)
+    again = tabctl(env, "open", f"{base}/empty", "--json")
+    assert again["created"], (empty, again)
+    print(
+        "ok: open, goto and --window-per-origin find a tab still loading, "
+        "and goto's #fragment waits for its page"
+    )
+
+
+def check_open_at_once(env: dict, base: str, fresh: str) -> None:
+    """Two opens of one URL at once make one tab, and two of a new
+    origin with --window-per-origin make one window."""
+
+    def at_once(*urls: str, more: tuple[str, ...] = ()) -> None:
+        procs = [
+            subprocess.Popen(
+                [ROOT / "scripts" / "tabctl-live", "open", url, *more],
+                env=env,
+                stdout=subprocess.DEVNULL,
+            )
+            for url in urls
+        ]
+        for proc in procs:
+            assert proc.wait(20) == 0
+
+    def blank() -> dict[int, int]:
+        """Tabs at about:blank, by id, with their window."""
+        tabs = tabctl(env, "ls", "--json")["tabs"]
+        return {
+            t["id"]: t["windowId"] for t in tabs if t["url"] == "about:blank"
+        }
+
+    already = blank()
+    with slow_pages_held():
+        at_once(f"{base}/slow/twice", f"{base}/slow/twice")
+        twice = blank().keys() - already.keys()
+        assert len(twice) == 1, twice
+        at_once(
+            f"{fresh}/slow/a",
+            f"{fresh}/slow/b",
+            more=("--window-per-origin",),
+        )
+        made = {i: w for i, w in blank().items() if i not in already}
+        assert len(made) == 3, made
+        assert len({made[i] for i in made.keys() - twice}) == 1, made
+    wait_for(
+        "the held pages to load", lambda: not blank().keys() & made.keys()
+    )
+    print("ok: two opens at once make one tab, or one window per origin")
+
+
 def check_idle(env: dict) -> None:
     hosts = find_hosts(env)
     assert len(hosts) == 1, hosts
@@ -526,12 +637,16 @@ def main() -> int:
     keep = "--keep" in sys.argv[1:]
     scratch = Path(tempfile.mkdtemp(prefix="tabctl-check-"))
     env = write_profile(scratch)
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{server.server_address[1]}"
-    other_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
-    threading.Thread(target=other_server.serve_forever, daemon=True).start()
-    other = f"http://127.0.0.1:{other_server.server_address[1]}"
+    # One origin for most checks, one more, and two that no window
+    # shows until a check opens them.
+    servers = [
+        http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+        for _ in range(4)
+    ]
+    for server in servers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    Page.answer_slow.set()
+    origins = [f"http://127.0.0.1:{s.server_address[1]}" for s in servers]
     log = (scratch / "firefox.log").open("w")
     firefox = subprocess.Popen(
         [
@@ -548,7 +663,7 @@ def main() -> int:
         start_new_session=True,
     )
     try:
-        run_checks(env, base, other)
+        run_checks(env, *origins)
     except AssertionError as error:
         print(f"FAIL: {error}\nFirefox's log: {scratch / 'firefox.log'}")
         keep = True
@@ -556,8 +671,8 @@ def main() -> int:
     finally:
         os.killpg(firefox.pid, signal.SIGTERM)
         firefox.wait(timeout=30)
-        server.shutdown()
-        other_server.shutdown()
+        for server in servers:
+            server.shutdown()
         sock = Path(env["XDG_RUNTIME_DIR"]) / "tabctl" / "host.sock"
         if sock.exists():
             print("note: the host's socket outlived Firefox")
