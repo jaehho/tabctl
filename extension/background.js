@@ -25,8 +25,16 @@ function connect() {
   });
 }
 
+// Firefox reports a tab that open has just made at about:blank until
+// its page starts loading; until then this holds, by tab id, the
+// address the tab was opened at, so the next open or goto finds it.
+const opening = new Map();
+
 browser.tabs.onUpdated.addListener(
-  (tabId) => {
+  (tabId, { url }) => {
+    if (url !== "about:blank") {
+      opening.delete(tabId);
+    }
     try {
       port?.postMessage({ event: "url", tabId });
     } catch (error) {
@@ -35,6 +43,12 @@ browser.tabs.onUpdated.addListener(
   },
   { properties: ["url"] },
 );
+browser.tabs.onRemoved.addListener((tabId) => opening.delete(tabId));
+
+// The address tab shows, or is about to show when open made it.
+function addressOf(tab) {
+  return tab.url === "about:blank" ? (opening.get(tab.id) ?? tab.url) : tab.url;
+}
 
 async function receive(port, message) {
   if (message.hello !== undefined) {
@@ -55,14 +69,26 @@ async function receive(port, message) {
 
 const HANDLERS = {
   list: listAll,
-  open: openUrl,
-  goto: gotoUrl,
+  open: oneAtATime(openUrl),
+  goto: oneAtATime(gotoUrl),
   group: groupTabs,
   ungroup: ({ tabIds }) => browser.tabs.ungroup(tabIds).then(() => null),
   close: ({ tabIds }) => browser.tabs.remove(tabIds).then(() => null),
   "edit-group": ({ groupId, ...properties }) =>
     browser.tabGroups.update(groupId, defined(properties)).then(describeGroup),
 };
+
+// handler, run after every earlier call of a oneAtATime handler has
+// settled: an open looks for its tab before it makes one, so two opens
+// at once would otherwise each find none and make a tab or a window.
+let queue = Promise.resolve();
+function oneAtATime(handler) {
+  return (args) => {
+    const run = queue.then(() => handler(args));
+    queue = run.catch(() => {});
+    return run;
+  };
+}
 
 async function listAll() {
   const [windows, groups, tabs] = await Promise.all([
@@ -129,9 +155,11 @@ async function openTab(url, origin) {
     origin === null ? await lastFocusedWindow() : await windowShowing(origin);
   if (windowId === undefined) {
     const made = await browser.windows.create({ url });
+    opening.set(made.tabs[0].id, url);
     return { tab: describeTab(made.tabs[0]), created: true };
   }
   const tab = await browser.tabs.create({ url, windowId });
+  opening.set(tab.id, url);
   await browser.windows.update(windowId, { focused: true });
   return { tab: describeTab(tab), created: true };
 }
@@ -152,7 +180,7 @@ async function lastFocusedWindow() {
 async function windowShowing(origin) {
   const tabs = await browser.tabs.query({ windowType: "normal" });
   const latest = tabs
-    .filter((tab) => samePage(tab.url)?.origin === origin.origin)
+    .filter((tab) => samePage(addressOf(tab))?.origin === origin.origin)
     .reduce(
       (best, tab) =>
         best === undefined || tab.lastAccessed > best.lastAccessed
@@ -213,7 +241,10 @@ async function findTab(url, matchParams) {
       )
     );
   };
-  return (await browser.tabs.query({})).find((tab) => same(tab.url));
+  const found = (await browser.tabs.query({})).find((tab) =>
+    same(addressOf(tab)),
+  );
+  return found && { ...found, url: addressOf(found) };
 }
 
 // Loads tab's own address with url's #fragment and returns the address
