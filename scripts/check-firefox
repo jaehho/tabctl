@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 FIREFOX = shutil.which("firefox-developer-edition") or shutil.which("firefox")
 IDLE_MS = 2000
-SLOW_S = 2  # how long a /slow/ page takes to answer
+HOLD_MAX_S = 20  # the longest a held /slow/ page waits to answer
 PREFS = {
     "xpinstall.signatures.required": False,
     "extensions.autoDisableScopes": 0,
@@ -59,12 +59,15 @@ addEventListener("hashchange", () => {
 
 
 class Page(http.server.BaseHTTPRequestHandler):
-    """Any path: a page titled with that path, after SLOW_S for a path
-    under /slow/. Every path asked for goes in `loads`, and each report
-    of a hashchange in `hashchanges`."""
+    """Any path: a page titled with that path, except /empty, which
+    answers 204 No Content; a path under /slow/
+    answers only while `answer_slow` is set, which a check clears to
+    keep a tab loading. Every path asked for goes in `loads`, and each
+    report of a hashchange in `hashchanges`."""
 
     loads: ClassVar[list[str]] = []
     hashchanges: ClassVar[list[dict]] = []
+    answer_slow: ClassVar[threading.Event] = threading.Event()
 
     def do_GET(self):
         url = urlsplit(self.path)
@@ -76,7 +79,11 @@ class Page(http.server.BaseHTTPRequestHandler):
             return
         Page.loads.append(self.path)
         if url.path.startswith("/slow/"):
-            time.sleep(SLOW_S)
+            Page.answer_slow.wait(HOLD_MAX_S)
+        if url.path == "/empty":
+            self.send_response(204)
+            self.end_headers()
+            return
         body = (
             f"<title>{self.path}</title>{self.path}{REPORT_HASHCHANGE}"
         ).encode()
@@ -519,31 +526,54 @@ def check_window_per_origin(env: dict, base: str, other: str) -> None:
     )
 
 
+@contextlib.contextmanager
+def slow_pages_held():
+    """/slow/ pages answer only once the block is done, so a tab open
+    makes for one is still loading, at about:blank, inside it."""
+    Page.answer_slow.clear()
+    try:
+        yield
+    finally:
+        Page.answer_slow.set()
+
+
 def check_open_while_loading(env: dict, base: str, fresh: str) -> None:
     """open and goto find a tab open has just made while Firefox still
-    reports it at about:blank, before its page answers, and so does
-    --window-per-origin find its window."""
+    reports it at about:blank, and so does --window-per-origin find its
+    window; goto's #fragment waits for the page instead of starting its
+    load again."""
     url = f"{base}/slow/a"
-    first = tabctl(env, "open", url, "--json")
-    assert first["tab"]["url"] == "about:blank", (
-        "Firefox gave the new tab's address at once; this tests nothing",
-        first,
-    )
-    again = tabctl(env, "open", url, "--json")
-    assert not again["created"], (first, again)
-    assert again["tab"]["id"] == first["tab"]["id"], (first, again)
-    assert again["tab"]["url"] == url, again
-    moved = tabctl(env, "goto", f"{url}#x", "--json")
-    assert moved["tab"]["id"] == first["tab"]["id"], moved
 
     def per_origin(path: str) -> dict:
         return tabctl(
             env, "open", fresh + path, "--window-per-origin", "--json"
         )
 
-    one, two = per_origin("/slow/a"), per_origin("/slow/b")
-    assert two["tab"]["windowId"] == one["tab"]["windowId"], (one, two)
-    print("ok: open, goto and --window-per-origin find a tab still loading")
+    with slow_pages_held():
+        first = tabctl(env, "open", url, "--json")
+        assert first["tab"]["url"] == "about:blank", first
+        again = tabctl(env, "open", url, "--json")
+        assert not again["created"], (first, again)
+        assert again["tab"]["id"] == first["tab"]["id"], (first, again)
+        assert again["tab"]["url"] == url, again
+        moved = tabctl(env, "goto", f"{url}#x", "--json")
+        assert moved["tab"]["id"] == first["tab"]["id"], moved
+        assert moved["tab"]["url"] == f"{url}#x", moved
+        one, two = per_origin("/slow/p"), per_origin("/slow/q")
+        assert two["tab"]["windowId"] == one["tab"]["windowId"], (one, two)
+    wait_for_hashchange("/slow/a", "x")
+    assert Page.loads.count("/slow/a") == 1, ("a second load", Page.loads)
+    # A load that brings no page leaves the tab at about:blank for good,
+    # and showing nothing, it is not the URL's tab.
+    empty = tabctl(env, "open", f"{base}/empty", "--json")
+    wait_for("the 204", lambda: "/empty" in Page.loads)
+    time.sleep(1)
+    again = tabctl(env, "open", f"{base}/empty", "--json")
+    assert again["created"], (empty, again)
+    print(
+        "ok: open, goto and --window-per-origin find a tab still loading, "
+        "and goto's #fragment waits for its page"
+    )
 
 
 def check_open_at_once(env: dict, base: str, fresh: str) -> None:
@@ -562,19 +592,29 @@ def check_open_at_once(env: dict, base: str, fresh: str) -> None:
         for proc in procs:
             assert proc.wait(20) == 0
 
-    def showing(prefix: str) -> list[dict]:
+    def blank() -> dict[int, int]:
+        """Tabs at about:blank, by id, with their window."""
         tabs = tabctl(env, "ls", "--json")["tabs"]
-        return [t for t in tabs if t["url"].startswith(prefix)]
+        return {
+            t["id"]: t["windowId"] for t in tabs if t["url"] == "about:blank"
+        }
 
-    twice = f"{base}/twice"
-    at_once(twice, twice)
-    wait_for("the tab for both opens", lambda: showing(twice), 10)
-    time.sleep(1)
-    assert len(showing(twice)) == 1, showing(twice)
-    at_once(f"{fresh}/a", f"{fresh}/b", more=("--window-per-origin",))
-    wait_for("both tabs of the new origin", lambda: len(showing(fresh)) == 2)
-    windows = {t["windowId"] for t in showing(fresh)}
-    assert len(windows) == 1, showing(fresh)
+    already = blank()
+    with slow_pages_held():
+        at_once(f"{base}/slow/twice", f"{base}/slow/twice")
+        twice = blank().keys() - already.keys()
+        assert len(twice) == 1, twice
+        at_once(
+            f"{fresh}/slow/a",
+            f"{fresh}/slow/b",
+            more=("--window-per-origin",),
+        )
+        made = {i: w for i, w in blank().items() if i not in already}
+        assert len(made) == 3, made
+        assert len({made[i] for i in made.keys() - twice}) == 1, made
+    wait_for(
+        "the held pages to load", lambda: not blank().keys() & made.keys()
+    )
     print("ok: two opens at once make one tab, or one window per origin")
 
 
@@ -605,6 +645,7 @@ def main() -> int:
     ]
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
+    Page.answer_slow.set()
     origins = [f"http://127.0.0.1:{s.server_address[1]}" for s in servers]
     log = (scratch / "firefox.log").open("w")
     firefox = subprocess.Popen(
