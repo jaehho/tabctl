@@ -31,8 +31,10 @@ function connect() {
 // ends without a page (a 204, a stopped load) ends it too.
 const opening = new Map();
 // The #fragment a later open or goto asked of such a tab, by tab id, as
-// {hash, loadReplace}: loading it before the page arrives would start
-// the load again, so it waits for the page to finish loading.
+// {page, hash, loadReplace}: loading it before the page arrives would
+// start the load again, so it waits for the page to finish loading, and
+// is dropped if the tab has gone to another page (origin and path: a
+// page may rewrite its query as it loads, as marimo does).
 const jumps = new Map();
 
 browser.tabs.onUpdated.addListener(
@@ -44,7 +46,7 @@ browser.tabs.onUpdated.addListener(
       opening.delete(tabId);
       const jump = jumps.get(tabId);
       jumps.delete(tabId);
-      if (jump && tab.url !== "about:blank") {
+      if (jump && tab.url !== "about:blank" && pageOf(tab.url) === jump.page) {
         const address = new URL(tab.url);
         address.hash = jump.hash;
         browser.tabs
@@ -74,6 +76,11 @@ function rememberOpening(tab, url) {
   if (tab.url === "about:blank") {
     opening.set(tab.id, new URL(url).href);
   }
+}
+
+function pageOf(url) {
+  const { origin, pathname } = new URL(url);
+  return origin + pathname;
 }
 
 // The address tab shows, or is about to show when open made it.
@@ -109,10 +116,10 @@ const HANDLERS = {
     browser.tabGroups.update(groupId, defined(properties)).then(describeGroup),
 };
 
-// How long a oneAtATime call waits for the one before it to settle:
-// under the host's reply timeout (REPLY_TIMEOUT_S, 4 s, in
-// src/tabctl/host.py), so a call that never settles delays the next by
-// this much instead of holding up every later one.
+// How long a oneAtATime call may hold up the next one: under the host's
+// reply timeout (REPLY_TIMEOUT_S, 4 s, in src/tabctl/host.py), so a call
+// that never settles delays each later one by this much in turn instead
+// of holding them all up.
 const QUEUE_WAIT_MS = 3000;
 
 // handler, run after every earlier call of a oneAtATime handler has
@@ -121,9 +128,13 @@ const QUEUE_WAIT_MS = 3000;
 let queue = Promise.resolve();
 function oneAtATime(handler) {
   return (args) => {
-    const waited = new Promise((resolve) => setTimeout(resolve, QUEUE_WAIT_MS));
-    const run = Promise.race([queue, waited]).then(() => handler(args));
-    queue = run.catch(() => {});
+    const run = queue.then(() => handler(args));
+    queue = queue.then(() =>
+      Promise.race([
+        run.catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, QUEUE_WAIT_MS)),
+      ]),
+    );
     return run;
   };
 }
@@ -300,7 +311,7 @@ async function jumpTo(tab, url, { loadReplace }) {
   const address = new URL(tab.url);
   address.hash = hash;
   if (tab.loading) {
-    jumps.set(tab.id, { hash, loadReplace });
+    jumps.set(tab.id, { page: pageOf(tab.url), hash, loadReplace });
     return address.href;
   }
   await browser.tabs.update(tab.id, { url: address.href, loadReplace });
