@@ -1,5 +1,5 @@
-// Runs in the page of a handed-over tab, in the extension's own world: it
-// shares the page's elements, not its scripts. handover.js injects it
+// Runs in a page that an agent works in, in the extension's own world: it
+// shares the page's elements, not its scripts. agents.js injects it
 // before each call; the first copy in a document stays, with its
 // references. Its functions return {error} rather than throw, so a call
 // that fails otherwise means the page is gone.
@@ -1184,7 +1184,7 @@ globalThis.tabctlPage ??= (() => {
   // What submitting form by submitter needs: null when nothing, {error}
   // when it cannot be done here, else {form, address, place, clause, why},
   // where place and clause tell the user where the form goes.
-  function judgeSubmit(form, submitter, allowed) {
+  function judgeSubmit(form, submitter) {
     const given = (name) =>
       submitter?.getAttribute(`form${name}`) ?? form.getAttribute(name) ?? "";
     const { URL: here } = form.ownerDocument;
@@ -1213,22 +1213,17 @@ globalThis.tabctlPage ??= (() => {
     if (!staysInTab(form, given("target"))) {
       return {
         error:
-          "the form opens a new tab, which would not be handed over: the " +
+          "the form opens a new tab, which tabctl cannot watch over: the " +
           "user has to submit it",
       };
     }
     const scripted = to?.protocol === "javascript:";
-    const origin = scripted ? location.origin : (to?.origin ?? "null");
     const address = scripted || !to ? null : addressSent(to, method === "post");
     const place = !address
       ? "this page"
       : address.startsWith(`${location.origin}/`)
         ? address.slice(location.origin.length)
         : address;
-    if (!allowed.includes(origin)) {
-      const why = `the user has not allowed ${origin} in this tab`;
-      return describeSubmit(address, place, why);
-    }
     if (isSearch(form, submitter)) {
       return null;
     }
@@ -1261,11 +1256,11 @@ globalThis.tabctlPage ??= (() => {
 
   // What a click aimed at an element that lands on `hit` needs: {error},
   // or {form, clause, why}, with why null when it needs nothing.
-  function judgeClick(aimedAt, hit, allowed) {
+  function judgeClick(aimedAt, hit) {
     const reached = reachedFrom(hit);
     const submitter = reached.find(isSubmitter);
     const submit =
-      submitter && judgeSubmit(submitter.form, submitter, allowed);
+      submitter && judgeSubmit(submitter.form, submitter);
     if (submit) {
       return missingIn(submitter) ?? submit;
     }
@@ -1294,13 +1289,13 @@ globalThis.tabctlPage ??= (() => {
   const OFTEN_SENDS = "Enter in a text field often sends it";
 
   // The same for Enter in a text field.
-  function judgeEnter(field, allowed) {
+  function judgeEnter(field) {
     const { form } = field;
     if (field.localName === "input" && form) {
       const button = defaultButton(form);
       const verdict = button
-        ? judgeClick(button, button, allowed)
-        : (judgeSubmit(form, null, allowed) ?? { clause: "", why: null });
+        ? judgeClick(button, button)
+        : (judgeSubmit(form, null) ?? { clause: "", why: null });
       const isPost = /^post$/i.test(form.getAttribute("method"));
       return verdict.why || verdict.error || !isPost || isSearchField(field)
         ? verdict
@@ -1489,7 +1484,7 @@ globalThis.tabctlPage ??= (() => {
   // words of `said` and the submit's clause; it lets one submit pass.
   function watchOver(
     element,
-    { said, form: foreseen = null, allowed, approved, brief = false },
+    { said, form: foreseen = null, approved, brief = false },
   ) {
     release();
     const end = new AbortController();
@@ -1535,7 +1530,7 @@ globalThis.tabctlPage ??= (() => {
 
     // What stands against submitting form, null when nothing does.
     function objection(form, submitter, taken = null) {
-      const verdict = judgeSubmit(form, submitter, allowed);
+      const verdict = judgeSubmit(form, submitter);
       if (!verdict) {
         return null;
       }
@@ -1650,7 +1645,7 @@ globalThis.tabctlPage ??= (() => {
       }
       const { formData } = event;
       const submitter = submitting?.form === form ? submitting.submitter : null;
-      const verdict = judgeSubmit(form, submitter, allowed);
+      const verdict = judgeSubmit(form, submitter);
       const { to, method } = verdict ?? {};
       gathered = { form, formData, to, method };
       if (isUsersOwn()) {
@@ -1765,27 +1760,6 @@ globalThis.tabctlPage ??= (() => {
         stop(event, { submits: to.origin });
         return;
       }
-      if (!allowed.includes(to.origin)) {
-        stop(event, inFrame ? { goes: url } : { leavesTo: url });
-      }
-    }
-
-    // A script's click on a link into a frame or a new tab, which no
-    // navigation here announces.
-    function onClick(event) {
-      const link = event
-        .composedPath()
-        .find((e) => e.nodeType === Node.ELEMENT_NODE && e.matches(":any-link"));
-      const to = link && URL.parse(addressOf(link));
-      if (
-        !event.isTrusted &&
-        !isUsersOwn() &&
-        /^https?:$/.test(to?.protocol) &&
-        !allowed.includes(to.origin) &&
-        !opensHere(link, link.getAttribute("target"))
-      ) {
-        stop(event, { goes: to.href });
-      }
     }
 
     // The user has clicked, typed or answered a dialog in the page.
@@ -1877,31 +1851,6 @@ globalThis.tabctlPage ??= (() => {
           return root;
         },
       );
-      // Going back to a page of another site is not announced.
-      const { prototype } = page.History;
-      const steps = { back: () => -1, forward: () => 1, go: (by) => by | 0 };
-      for (const [name, stepOf] of Object.entries(steps)) {
-        const make = (own) => function (...given) {
-          const step = stepOf(...given);
-          if (step !== 0 && !isUsersOwn() && leavesSite(step)) {
-            stop(null, { goes: "an earlier or later page of another site" });
-            return undefined;
-          }
-          return own.call(this, ...given);
-        };
-        wrap(view, prototype, name, make);
-      }
-    }
-
-    // Whether that many steps in the tab's history lead to another site.
-    // Firefox tells only of the entries of this site next to this one.
-    function leavesSite(step) {
-      const { currentEntry } = window.navigation;
-      const known = window.navigation.entries();
-      return (
-        known.length < window.history.length &&
-        !known[(currentEntry?.index ?? 0) + step]
-      );
     }
 
     const heard = { capture: true, signal };
@@ -1922,7 +1871,6 @@ globalThis.tabctlPage ??= (() => {
       for (const type of ["pointerdown", "mousedown", "click", "keydown"]) {
         place.addEventListener(type, onHand, heard);
       }
-      place.addEventListener("click", onClick, heard);
       if (places.has(keyOf(place))) {
         return;
       }
@@ -1956,7 +1904,7 @@ globalThis.tabctlPage ??= (() => {
       }
       for (const form of keyOf(place).querySelectorAll("form")) {
         const target = form.getAttribute("target");
-        const verdict = judgeSubmit(form, null, allowed);
+        const verdict = judgeSubmit(form, null);
         if (verdict?.place && !copies.has(form) && !opensHere(form, target)) {
           haltTarget(form, target);
           stop(null, { maybe: verdict.place });
@@ -2013,7 +1961,7 @@ globalThis.tabctlPage ??= (() => {
         }
         // Wrapped before the answer comes: the page may move the tab at once.
         const asking = browser.runtime
-          .sendMessage({ what: "is-handed-over" })
+          .sendMessage({ what: "agents-on" })
           .catch(() => false);
         [window, ...placesIn(document)]
           .filter((place) => place.document)
@@ -2056,7 +2004,7 @@ globalThis.tabctlPage ??= (() => {
   }
 
   // What to tell of something stopped that nobody is asked about.
-  function noteOf({ error, submits, maybe, goes, leavesTo, held }) {
+  function noteOf({ error, submits, maybe, held }) {
     if (maybe) {
       return {
         note:
@@ -2065,12 +2013,7 @@ globalThis.tabctlPage ??= (() => {
       };
     }
     const tried =
-      held ??
-      (error
-        ? "submit a form"
-        : submits
-          ? `submit a form to ${submits}`
-          : `go to ${goes ?? leavesTo}`);
+      held ?? (error ? "submit a form" : `submit a form to ${submits}`);
     return {
       note:
         `the page then tried to ${tried} by itself, which was stopped: ` +
@@ -2079,32 +2022,8 @@ globalThis.tabctlPage ??= (() => {
   }
 
   // Does `action` on element under watchOver's eye, and returns {changed};
-  // or {held, why}, {leavesTo} or {error} when it set off something that
+  // or {held, why} or {error} when it set off something that
   // needs the user, which is then stopped.
-  // Frames that the user has let an agent act beside. The page lets them
-  // send the tab anywhere, and Firefox does not announce it.
-  const accepted = new WeakSet();
-  const MOVES =
-    "a frame in this page may send the tab to any site, which tabctl could " +
-    "not stop; asked once for this page";
-
-  // Google's own frame, on many ordinary pages, may do so too, but only
-  // tells people from programs. A page that is written to misuse its address
-  // could send what it likes elsewhere without it.
-  const CAPTCHA =
-    /^https:\/\/www\.(google\.com|recaptcha\.net)\/recaptcha\//;
-
-  const moversIn = () =>
-    [document, ...placesIn(document).map((place) => place.document ?? place)]
-      .flatMap((root) => [...root.querySelectorAll("iframe[sandbox]")])
-      .filter(
-        (frame) =>
-          frame.sandbox.contains("allow-top-navigation") &&
-          !documentIn(frame) &&
-          !(CAPTCHA.test(frame.src) && !frame.hasAttribute("srcdoc")) &&
-          !accepted.has(frame),
-      );
-
   async function guarded(element, terms, action) {
     // Without these events nothing could be stopped that is not foreseen.
     if (!("sourceElement" in (window.NavigateEvent?.prototype ?? {}))) {
@@ -2130,7 +2049,7 @@ globalThis.tabctlPage ??= (() => {
     if (state.touched) {
       release();
     }
-    if (stopped && (passed || !(stopped.held || stopped.leavesTo || stopped.error))) {
+    if (stopped && (passed || !(stopped.held || stopped.error))) {
       return { changed: true, ...noteOf(stopped) };
     }
     if (stopped) {
@@ -2143,7 +2062,7 @@ globalThis.tabctlPage ??= (() => {
 
   // Lets the stopped submit go on, once the user has allowed it. The page's
   // own handler ran when form.submit() was stopped, and must not run twice.
-  async function resume(_element, { submit, allowed, approved }) {
+  async function resume(_element, { submit, approved }) {
     const waiting = stoppedSubmit;
     if (!approved || waiting?.held !== approved || waiting.id !== submit) {
       return { error: "no submit waits here" };
@@ -2152,7 +2071,7 @@ globalThis.tabctlPage ??= (() => {
     const { form, submitter, taken, data, controls } = waiting;
     const done = `did: ${approved}`;
     if (taken) {
-      const terms = { said: approved, allowed, approved };
+      const terms = { said: approved, approved };
       const outcome = await guarded(document.body, terms, () => {
         guard.passed = { form: sendCopy(taken), address: null, gone: true };
       });
@@ -2166,7 +2085,7 @@ globalThis.tabctlPage ??= (() => {
     const added = controls.filter((control) => !control.isConnected);
     form.append(...added);
     const by = submitter?.form === form ? submitter : null;
-    const place = judgeSubmit(form, by, allowed)?.place;
+    const place = judgeSubmit(form, by)?.place;
     if (
       `submit a form to ${place}` !== approved ||
       gather(form, by) !== data
@@ -2180,7 +2099,6 @@ globalThis.tabctlPage ??= (() => {
     const terms = {
       said: approved,
       form,
-      allowed,
       approved: `${approved}, which submits a form to ${place}`,
     };
     const outcome = await guarded(form, terms, () => {
@@ -2311,7 +2229,7 @@ globalThis.tabctlPage ??= (() => {
     }
   }
 
-  async function click(element, { allowed, approved }) {
+  async function click(element, { approved }) {
     if (isDisabled(element)) {
       return { error: `${describe(element)} is disabled` };
     }
@@ -2328,18 +2246,6 @@ globalThis.tabctlPage ??= (() => {
     if (link && !/^(https?|javascript):/.test(address)) {
       const to = cut(plain(address), SAID_LIMIT);
       return { error: `the link leads out of the page, to "${to}"` };
-    }
-    if (link && /^https?:/.test(address)) {
-      if (!staysInTab(link, link.getAttribute("target"))) {
-        return {
-          error:
-            "the link opens a new tab, which would not be handed over; in " +
-            `this tab: tabctl page go '${inQuotes(address)}'`,
-        };
-      }
-      if (!allowed.includes(new URL(address).origin)) {
-        return { leavesTo: address };
-      }
     }
     // What is really pressed may be something inside the element.
     const pressed = pressedIn(reached);
@@ -2367,7 +2273,15 @@ globalThis.tabctlPage ??= (() => {
     if (why && approved !== said + clause) {
       return { held: said + clause, why };
     }
-    const terms = { said, form, allowed, approved };
+    // Firefox opens no new tab for a scripted click, so agents.js does.
+    const opensTab =
+      link &&
+      /^https?:/.test(address) &&
+      !staysInTab(link, link.getAttribute("target"));
+    if (opensTab) {
+      return { opens: address, done: `opened ${describe(link)}` };
+    }
+    const terms = { said, form, approved };
     const done = `clicked ${describe(element)}`;
     const role = roleOf(element);
     const outcome = await guarded(element, terms, () => press(point));
@@ -2444,7 +2358,7 @@ globalThis.tabctlPage ??= (() => {
     number: "a number",
   };
 
-  async function type(element, { text, append, allowed }) {
+  async function type(element, { text, append }) {
     if (!isTypedIn(element)) {
       return { error: `${describe(element)} is not a text field` };
     }
@@ -2463,7 +2377,7 @@ globalThis.tabctlPage ??= (() => {
     const wanted = append && !rich ? element.value + text : text;
     // Typing in one is never approved: a page that submits on it would
     // submit half-filled forms.
-    const outcome = await guarded(element, { said: done, allowed }, () => {
+    const outcome = await guarded(element, { said: done }, () => {
       if (rich) {
         setRichText(element, text, append);
       } else {
@@ -2477,7 +2391,7 @@ globalThis.tabctlPage ??= (() => {
           "stopped: the user has to fill it in",
       };
     }
-    if (outcome.error || outcome.leavesTo) {
+    if (outcome.error) {
       return outcome;
     }
     const form = FORMS[element.type];
@@ -2501,7 +2415,7 @@ globalThis.tabctlPage ??= (() => {
     return { done, reads, ...outcome, changed: true };
   }
 
-  async function select(element, { option, allowed, approved }) {
+  async function select(element, { option, approved }) {
     if (element.localName !== "select") {
       return {
         error:
@@ -2526,7 +2440,7 @@ globalThis.tabctlPage ??= (() => {
     if (!waits && SAYS.entry(squash(choice.label)) && approved !== said) {
       return { held: said, why: NAMED };
     }
-    const terms = { said, allowed, approved };
+    const terms = { said, approved };
     const outcome = await guarded(element, terms, () => {
       element.focus({ preventScroll: true });
       if (element.multiple) {
@@ -2573,9 +2487,9 @@ globalThis.tabctlPage ??= (() => {
       );
   }
 
-  async function scroll(element, { to, allowed }) {
+  async function scroll(element, { to }) {
     const scroller = scrollerFor(element);
-    const terms = { said: `scroll ${to}`, allowed, brief: true };
+    const terms = { said: `scroll ${to}`, brief: true };
     if (to === "here") {
       const outcome = await guarded(element, terms, () =>
         element.scrollIntoView({ block: "center", behavior: "instant" }),
@@ -2627,7 +2541,7 @@ globalThis.tabctlPage ??= (() => {
   // What a field held when the user was asked about Enter in it.
   const asked = new WeakMap();
 
-  async function pressKey(element, { key, allowed, approved }) {
+  async function pressKey(element, { key, approved }) {
     if (!Object.hasOwn(KEYS, key)) {
       return { error: `no such key: ${key}` };
     }
@@ -2660,7 +2574,7 @@ globalThis.tabctlPage ??= (() => {
             "to press, or name the field",
         };
       }
-      const verdict = judgeEnter(element, allowed);
+      const verdict = judgeEnter(element);
       if (verdict.error) {
         return verdict;
       }
@@ -2683,7 +2597,7 @@ globalThis.tabctlPage ??= (() => {
       composed: true,
     };
     const done = `pressed ${key} in ${describe(element)}`;
-    const terms = { said, form, allowed, approved };
+    const terms = { said, form, approved };
     const outcome = await guarded(element, terms, () => {
       element.focus?.({ preventScroll: true });
       const goesOn =
@@ -2711,20 +2625,6 @@ globalThis.tabctlPage ??= (() => {
     }
   }
 
-  // Goes to another #fragment of this page, which its script may act on.
-  async function goInPage(_element, { url, allowed }) {
-    const [page, fragment] = url.split("#");
-    if (fragment === undefined || page !== document.URL.split("#")[0]) {
-      return { error: "not an address in this page: tabctl page go" };
-    }
-    const terms = { said: `go to ${url}`, allowed };
-    const outcome = await guarded(document.body, terms, () => {
-      // Only this part of the address, whatever the rest is by now.
-      location.hash = fragment;
-    });
-    return { done: `went to ${url}`, ...outcome };
-  }
-
   const ACTIONS = {
     click,
     type,
@@ -2732,7 +2632,6 @@ globalThis.tabctlPage ??= (() => {
     scroll,
     press: pressKey,
     resume,
-    go: goInPage,
   };
   let acting = false;
 
@@ -2758,17 +2657,6 @@ globalThis.tabctlPage ??= (() => {
       return {
         error: `no element ${ref} on the page now: read the page again`,
       };
-    }
-    // A question of its own, so that an Allow for a "Send" is not one for
-    // this too, nor the other way round.
-    const movers = moversIn();
-    if (movers.length > 0) {
-      const beside = "act in this page, beside a frame that can move the tab";
-      if (request.approved !== beside) {
-        return { held: beside, why: MOVES, ref: element && refOf(element) };
-      }
-      movers.forEach((frame) => accepted.add(frame));
-      request.approved = null;
     }
     acting = true;
     try {
