@@ -115,6 +115,8 @@ globalThis.tabctlPage ??= (() => {
   ]);
   const NAME_LIMIT = 200;
   const SAID_LIMIT = 80;
+  const AROUND_ENOUGH = 60;
+  const AROUND_LIMIT = 200;
   const VALUE_LIMIT = 2000;
   const OPTIONS_LIMIT = 50;
 
@@ -154,6 +156,17 @@ globalThis.tabctlPage ??= (() => {
       "";
     return URL.parse(given, link.baseURI)?.href ?? given;
   }
+
+  // The target that applies to a link or form with this one of its own.
+  function targetOf(element, target) {
+    const base = element.ownerDocument.querySelector("base[target]");
+    return (target || base?.target || "_self").toLowerCase();
+  }
+
+  // Whether what is opened in this target takes the place of the page.
+  const opensHere = (element, target) =>
+    ["_self", "_top", "_parent"].includes(targetOf(element, target)) &&
+    (element.ownerDocument === document || targetOf(element, target) !== "_self");
 
   // Whether what is opened in this target stays in the tab.
   function staysInTab(element, target) {
@@ -319,6 +332,27 @@ globalThis.tabctlPage ??= (() => {
       squash(element.getAttribute("aria-placeholder")) ||
       "";
     return cut(name, NAME_LIMIT);
+  }
+
+  // The text around an element, by which a person tells one "Delete" from
+  // the next: its row's, or else that of the nearest part that says enough.
+  function around(element) {
+    const ROW =
+      "li, tr, article, [role=row], [role=listitem], [role=article], " +
+      "[role=option], [role=treeitem]";
+    let part = null;
+    let node = outwards(element);
+    for (let i = 0; node && node !== document.body && i < 10; i++) {
+      part = node;
+      if (node.matches(ROW) || wordsIn(node).text.length >= AROUND_ENOUGH) {
+        break;
+      }
+      node = outwards(node);
+    }
+    const text = part ? [...givenNames(part), wordsIn(part).text].join(" ") : "";
+    return text && text !== contentName(element)
+      ? `, in "${cut(text, AROUND_LIMIT)}"`
+      : "";
   }
 
   // Whether a field's value is its label, not something typed in.
@@ -699,8 +733,9 @@ globalThis.tabctlPage ??= (() => {
     const reached = [];
     for (let node = element; node; ) {
       reached.push(node);
-      if (node.localName === "label" && node.control) {
-        reached.push(node.control);
+      const { control } = node.localName === "label" ? node : {};
+      if (control && !reached.includes(control)) {
+        reached.push(...reachedFrom(control));
       }
       node = outwards(node);
     }
@@ -740,9 +775,10 @@ globalThis.tabctlPage ??= (() => {
   function isNamedToAct(element, pressed) {
     const role = roleOf(element);
     const control = isControl(element);
+    const inEditor = element.isContentEditable && !isEditingHost(element);
     if (
       SETS.has(role) ||
-      isTypedIn(element) ||
+      (isTypedIn(element) && !inEditor) ||
       onlyOpens(element, role) ||
       (!pressed.includes(element) &&
         !control &&
@@ -762,7 +798,7 @@ globalThis.tabctlPage ??= (() => {
       if (isPlainLink(element) || (!control && !pressed.includes(element))) {
         return SAYS.link(name);
       }
-      if (["option", "treeitem"].includes(role)) {
+      if (["option", "switch", "treeitem"].includes(role)) {
         return SAYS.entry(name);
       }
       return control || name.length <= SHORT_NAME
@@ -807,10 +843,15 @@ globalThis.tabctlPage ??= (() => {
     );
   }
 
+  // The address a form goes to, less what its fields take the place of.
+  function addressSent({ origin, pathname, search }, isPost) {
+    return origin + pathname + (isPost ? search : "");
+  }
+
   // What submitting form by submitter needs: null when nothing, {error}
   // when it cannot be done here, else {form, address, place, clause, why},
   // where place and clause tell the user where the form goes.
-  function judgeSubmit(form, submitter, allowed) {
+  function judgeSubmit(form, submitter, allowed, target = null) {
     const given = (name) =>
       submitter?.getAttribute(`form${name}`) ?? form.getAttribute(name) ?? "";
     const describeSubmit = (address, place, why) => ({
@@ -831,19 +872,24 @@ globalThis.tabctlPage ??= (() => {
         ? describeSubmit(null, "this page", "it submits a form")
         : null;
     }
-    if (!staysInTab(form, given("target"))) {
+    if (!staysInTab(form, target ?? given("target"))) {
       return {
         error:
           "the form opens a new tab, which would not be handed over: the " +
           "user has to submit it",
       };
     }
-    const to = URL.parse(given("action") || document.URL, form.baseURI);
+    const { URL: here } = form.ownerDocument;
+    const itself = /^https?:/.test(here) ? here : form.baseURI;
+    const to = URL.parse(given("action") || itself, form.baseURI);
     const scripted = to?.protocol === "javascript:";
     const origin = scripted ? location.origin : (to?.origin ?? "null");
-    const path = scripted ? "this page" : cut(to?.pathname ?? "", SAID_LIMIT);
-    const place = origin === location.origin ? path : origin + path;
-    const address = scripted ? null : origin + to?.pathname;
+    const address = scripted || !to ? null : addressSent(to, method === "post");
+    const place = !address
+      ? "this page"
+      : address.startsWith(`${location.origin}/`)
+        ? address.slice(location.origin.length)
+        : address;
     if (!allowed.includes(origin)) {
       const why = `the user has not allowed ${origin} in this tab`;
       return describeSubmit(address, place, why);
@@ -867,12 +913,21 @@ globalThis.tabctlPage ??= (() => {
       return submit;
     }
     const pressed = [aimedAt, pressedIn(reached)];
+    // A word that stands alone where the click lands may well be a button,
+    // though nothing in the page says so.
+    const under = reached.slice(0, Math.max(reached.indexOf(aimedAt), 0));
+    const word = under.some(
+      (e) =>
+        !isControl(e) &&
+        !SETS.has(roleOf(aimedAt)) &&
+        SAYS.entry(contentName(e)),
+    );
     const named = [aimedAt, ...reached].some(
       (e) =>
         isNamedToAct(e, pressed) &&
         !(e === submitter && ONLY_SUBMITS.test(nameOf(e))),
     );
-    return { form: null, clause: "", why: named ? NAMED : null };
+    return { form: null, clause: "", why: named || word ? NAMED : null };
   }
 
   // The same for Enter in a text field.
@@ -927,12 +982,19 @@ globalThis.tabctlPage ??= (() => {
   async function watching(element, action) {
     let changed = false;
     const url = document.URL;
-    const look = () =>
-      [
-        element.checked,
-        element.value,
-        isTypedIn(element) && element.ownerDocument.activeElement === element,
-      ].join();
+    // An element whose frame has loaded another page cannot be asked.
+    const look = () => {
+      try {
+        return [
+          element.checked,
+          element.value,
+          isTypedIn(element) &&
+            element.ownerDocument.activeElement === element,
+        ].join();
+      } catch {
+        return "gone";
+      }
+    };
     const before = look();
     const observer = new MutationObserver(() => {
       changed = true;
@@ -1001,29 +1063,52 @@ globalThis.tabctlPage ??= (() => {
       end,
       acting: false,
       attending: true,
+      byHand: false,
+      touched: false,
       passed: null,
       stopped: null,
     };
     guard = state;
+    // What to do about a form that has been sent to the top page to be
+    // stopped there: {what, address}.
+    const caught = new WeakMap();
+
+    // Whether the user is at work in the page, also in another site's
+    // frame, whose clicks are not heard here. Scripted clicks do not count
+    // for Firefox either.
+    const isUsersOwn = () =>
+      state.byHand || (!state.attending && navigator.userActivation?.isActive);
 
     function stop(event, what) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
+      event?.preventDefault();
+      event?.stopImmediatePropagation();
       if (state.stopped) {
         return;
       }
       state.stopped = what;
+      if (what.waiting) {
+        stoppedSubmit = what.waiting;
+      }
       if (!state.attending) {
         const { note } = noteOf(what);
         browser.runtime.sendMessage({ what: "stopped", note }).catch(() => {});
       }
     }
 
-    // Whether the submit may go on; otherwise it has been stopped.
-    function judge(event, form, submitter, bare) {
+    // What stands against submitting form, null when nothing does.
+    function objection(form, submitter, bare) {
       const verdict = judgeSubmit(form, submitter, allowed);
       if (!verdict) {
-        return true;
+        return null;
+      }
+      if (verdict.error) {
+        return { error: verdict.error };
+      }
+      const { passed } = state;
+      if (passed) {
+        // A form may be checked first and then submitted again.
+        const same = passed.form === form && passed.address === verdict.address;
+        return same && !passed.gone ? null : { submits: verdict.place };
       }
       // A submit counts as the action's own only when it surely is: an
       // earlier action may have left the page with one still to come.
@@ -1038,27 +1123,91 @@ globalThis.tabctlPage ??= (() => {
           : own &&
             approved === said &&
             (verdict.address ?? "").startsWith(`${location.origin}/`);
-      if (!verdict.error && !state.passed && named) {
-        state.passed = { form, address: verdict.address };
-        return true;
+      if (named) {
+        state.passed = { form, address: verdict.address, gone: false };
+        return null;
       }
-      if (verdict.error) {
-        stop(event, { error: verdict.error });
-      } else if (!own || state.passed || !state.attending) {
-        stop(event, { submits: verdict.place });
-      } else {
-        const held = `submit a form to ${verdict.place}`;
-        const why = `${verdict.why}, and the page's script does it on: ${said}`;
-        if (!state.stopped) {
-          stoppedSubmit = { held, form, submitter, bare };
-        }
-        stop(event, { held, why, resumes: true });
+      if (!own || !state.attending) {
+        return { submits: verdict.place };
       }
-      return false;
+      const held = `submit a form to ${verdict.place}`;
+      return {
+        held,
+        why: `${verdict.why}, and the page's script does it on: ${said}`,
+        resumes: true,
+        waiting: { held, form, submitter, bare },
+      };
     }
 
-    const onSubmit = (event) =>
-      judge(event, event.target, event.submitter, false);
+    let submitting = null;
+
+    function onSubmit(event) {
+      if (isUsersOwn()) {
+        return;
+      }
+      const { target: form, submitter } = event;
+      const what = objection(form, submitter, false);
+      if (what) {
+        stop(event, what);
+        return;
+      }
+      submitting = { form, submitter };
+      setTimeout(() => {
+        submitting = null;
+      });
+    }
+
+    // Every submit gathers the form's data first, form.submit() too, which
+    // is announced in no other way when it goes to a frame or a new tab.
+    // The form's target is read after that. So one that may not go is sent
+    // to the top page, where onNavigate stops it; a mere new FormData(form)
+    // sends nothing and shows by that. One that the user has allowed gets
+    // its target back last of all, if it still goes where they were told.
+    function onFormData(event) {
+      const form = event.target;
+      const submitter = submitting?.form === form ? submitting.submitter : null;
+      if (isUsersOwn()) {
+        return;
+      }
+      const what = objection(form, submitter, !submitting);
+      const { passed } = state;
+      if (!what && passed?.form !== form) {
+        return;
+      }
+      const bearers = [form, submitter].filter(Boolean);
+      const names = bearers.map((e) => (e === form ? "target" : "formtarget"));
+      const targets = bearers.map((e, i) => e.getAttribute(names[i]));
+      const restore = () =>
+        bearers.forEach((e, i) => {
+          if (targets[i] === null) {
+            e.removeAttribute(names[i]);
+          } else {
+            e.setAttribute(names[i], targets[i]);
+          }
+        });
+      bearers.forEach((e, i) => {
+        if (e === form || targets[i] !== null) {
+          e.setAttribute(names[i], "_top");
+        }
+      });
+      queueMicrotask(restore);
+      if (what) {
+        caught.set(form, what);
+        return;
+      }
+      caught.set(form, { submits: "somewhere else than allowed" });
+      form.ownerDocument.defaultView.addEventListener(
+        "formdata",
+        () => {
+          const now = judgeSubmit(form, submitter, allowed, targets.at(-1) ?? "");
+          if (now?.address === passed.address) {
+            restore();
+            caught.delete(form);
+          }
+        },
+        { once: true, signal: end.signal },
+      );
+    }
 
     function onNavigate(event, inFrame) {
       const { url, sameDocument } = event.destination;
@@ -1066,6 +1215,7 @@ globalThis.tabctlPage ??= (() => {
       const source = event.sourceElement;
       if (
         event.userInitiated ||
+        isUsersOwn() ||
         sameDocument ||
         !/^https?:$/.test(to?.protocol) ||
         // What a page loads into its frames by itself is its own content.
@@ -1076,16 +1226,19 @@ globalThis.tabctlPage ??= (() => {
       const submitter = source && isSubmitter(source) ? source : null;
       const form = source?.localName === "form" ? source : submitter?.form;
       if (form) {
-        const { passed } = state;
-        const going = passed?.form === form && !passed.gone;
-        if (!going && !judge(event, form, submitter, true)) {
+        const what =
+          caught.get(form) ?? objection(form, submitter, !submitter);
+        caught.delete(form);
+        if (what) {
+          stop(event, what);
           return;
         }
-        if (state.passed?.form === form) {
-          state.passed.gone = true;
+        const { passed } = state;
+        if (passed?.form === form) {
+          passed.gone = true;
           // Its script may have changed where it goes since it was judged.
-          if (to.origin + to.pathname !== state.passed.address) {
-            stop(event, { submits: to.origin + to.pathname });
+          if (addressSent(to, Boolean(event.formData)) !== passed.address) {
+            stop(event, { submits: to.href });
           }
           return;
         }
@@ -1098,22 +1251,107 @@ globalThis.tabctlPage ??= (() => {
       }
     }
 
-    const heard = { capture: true, signal: end.signal };
-    for (const place of [window, ...placesIn(document)]) {
-      place.addEventListener("submit", onSubmit, heard);
-      place.navigation?.addEventListener(
-        "navigate",
-        (event) => onNavigate(event, place !== window),
-        heard,
-      );
-      for (const type of ["pointerdown", "keydown"]) {
-        place.addEventListener(
-          type,
-          (event) => event.isTrusted && end.abort(),
-          heard,
-        );
+    // A script's click on a link into a frame or a new tab, which no
+    // navigation here announces.
+    function onClick(event) {
+      const link = event
+        .composedPath()
+        .find((e) => e.nodeType === Node.ELEMENT_NODE && e.matches(":any-link"));
+      const to = link && URL.parse(addressOf(link));
+      if (
+        !event.isTrusted &&
+        !isUsersOwn() &&
+        /^https?:$/.test(to?.protocol) &&
+        !allowed.includes(to.origin) &&
+        !opensHere(link, link.getAttribute("target"))
+      ) {
+        stop(event, { goes: to.href });
       }
     }
+
+    function onHand(event) {
+      if (!event.isTrusted) {
+        return;
+      }
+      state.byHand = true;
+      setTimeout(() => {
+        state.byHand = false;
+      });
+      // While the action is being watched, what it sets off is still its.
+      state.touched = true;
+      if (!state.attending) {
+        end.abort();
+      }
+    }
+
+    const heard = { capture: true, signal: end.signal };
+    const places = new Set();
+
+    let stillHeard = false;
+    const onHeard = () => {
+      stillHeard = true;
+    };
+
+    function listenIn(place) {
+      place.addEventListener("tabctl-heard", onHeard, heard);
+      place.addEventListener("submit", onSubmit, heard);
+      place.addEventListener("formdata", onFormData, heard);
+      for (const type of ["pointerdown", "mousedown", "click", "keydown"]) {
+        place.addEventListener(type, onHand, heard);
+      }
+      place.addEventListener("click", onClick, heard);
+      if (places.has(place)) {
+        return;
+      }
+      places.add(place);
+      const onLoad = (event) => onNavigate(event, place !== window);
+      place.navigation?.addEventListener("navigate", onLoad, heard);
+    }
+
+    // A frame made since. document.write() in it takes the listeners away
+    // again and may submit at once, but no load starts before this knows.
+    function listenInNew() {
+      for (const place of placesIn(document)) {
+        if (places.has(place)) {
+          continue;
+        }
+        listenIn(place);
+        if (place.document) {
+          const writing = new MutationObserver(() => {
+            stillHeard = false;
+            place.dispatchEvent(new Event("tabctl-heard"));
+            if (stillHeard) {
+              return;
+            }
+            listenIn(place);
+            const sent = [...place.document.forms].map((form) =>
+              judgeSubmit(form, null, allowed),
+            );
+            const first = sent.find((verdict) => verdict?.place);
+            if (first && state.attending && !state.passed && !isUsersOwn()) {
+              place.stop();
+              stop(null, { submits: first.place });
+            }
+          });
+          writing.observe(place.document, { childList: true, subtree: true });
+          end.signal.addEventListener("abort", () => writing.disconnect());
+        }
+      }
+    }
+
+    listenIn(window);
+    placesIn(document).forEach(listenIn);
+    document.addEventListener("tabctl-frame", listenInNew, heard);
+    window.addEventListener(
+      "blur",
+      () => {
+        const at = document.activeElement?.localName;
+        if (["iframe", "frame"].includes(at) && isUsersOwn()) {
+          end.abort();
+        }
+      },
+      heard,
+    );
     return state;
   }
 
@@ -1153,10 +1391,18 @@ globalThis.tabctlPage ??= (() => {
     const { stopped, passed } = state;
     state.attending = false;
     state.stopped = null;
+    if (state.touched) {
+      release();
+    }
     if (stopped && (passed || stopped.submits || stopped.goes)) {
       return { changed: true, ...noteOf(stopped) };
     }
-    return stopped ?? { changed };
+    if (stopped) {
+      // The elements of what waits stay here: a result cannot carry them.
+      const { waiting, ...told } = stopped;
+      return told;
+    }
+    return { changed };
   }
 
   // Lets the stopped submit go on, once the user has allowed it. The page's
@@ -1329,7 +1575,8 @@ globalThis.tabctlPage ??= (() => {
       nameFor(pressed) !== nameFor(element);
     const said =
       `click ${describe(element)}` +
-      (inner ? `, on its ${describe(pressed)}` : "");
+      (inner ? `, on its ${describe(pressed)}` : "") +
+      around(pressed ?? element);
     const { error, form, clause, why } = judgeClick(
       element,
       point.target,
@@ -1342,12 +1589,13 @@ globalThis.tabctlPage ??= (() => {
       return { held: said + clause, why };
     }
     const terms = { said, form, allowed, approved };
-    const outcome = await guarded(element, terms, () => press(point));
+    const done = `clicked ${describe(element)}`;
     const role = roleOf(element);
+    const outcome = await guarded(element, terms, () => press(point));
     const now = ["checkbox", "radio", "switch"].includes(role)
       ? `, now ${statesOf(element, role)[0]}`
       : "";
-    return { done: `clicked ${describe(element)}${now}`, ...outcome };
+    return { done: done + now, ...outcome };
   }
 
   // Sets a field's text and tells the page as typing would.
@@ -1518,12 +1766,16 @@ globalThis.tabctlPage ??= (() => {
       .reduce((best, e) => (area(e) > area(best) ? e : best), page);
   }
 
-  function scroll(element, { to }) {
-    if (to === "here") {
-      element.scrollIntoView({ block: "center", behavior: "instant" });
-      return { done: `scrolled to ${describe(element)}`, changed: true };
-    }
+  async function scroll(element, { to, allowed }) {
     const scroller = scrollerFor(element);
+    const terms = { said: `scroll ${to}`, allowed };
+    if (to === "here") {
+      const outcome = await guarded(element, terms, () =>
+        element.scrollIntoView({ block: "center", behavior: "instant" }),
+      );
+      const done = `scrolled to ${describe(element)}`;
+      return { done, ...outcome, changed: true };
+    }
     const before = scroller.scrollTop;
     const page = scroller.clientHeight * 0.9;
     const top = {
@@ -1532,11 +1784,14 @@ globalThis.tabctlPage ??= (() => {
       top: 0,
       bottom: scroller.scrollHeight,
     }[to];
-    scroller.scrollTo({ top, behavior: "instant" });
+    const outcome = await guarded(scroller, terms, () =>
+      scroller.scrollTo({ top, behavior: "instant" }),
+    );
     const room = scroller.scrollHeight - scroller.clientHeight;
     const share = room > 0 ? Math.round((scroller.scrollTop / room) * 100) : 100;
     return {
       done: `scrolled ${to}, now at ${share}%`,
+      ...outcome,
       changed: scroller.scrollTop !== before,
     };
   }
@@ -1566,7 +1821,11 @@ globalThis.tabctlPage ??= (() => {
     if (!Object.hasOwn(KEYS, key)) {
       return { error: `no such key: ${key}` };
     }
-    const said = `press ${key} in ${describe(element)}`;
+    const typed = isTypedIn(element) && !isSecret(element);
+    const text = typed ? squash(element.value ?? element.innerText) : "";
+    const said =
+      `press ${key} in ${describe(element)}` +
+      (key === "Enter" && text ? `, which holds "${cut(text, NAME_LIMIT)}"` : "");
     let form = null;
     if (key === "Enter") {
       // Elsewhere Enter is a click by another name, and may reach a field's
@@ -1597,6 +1856,7 @@ globalThis.tabctlPage ??= (() => {
       cancelable: true,
       composed: true,
     };
+    const done = `pressed ${key} in ${describe(element)}`;
     const terms = { said, form, allowed, approved };
     const outcome = await guarded(element, terms, () => {
       element.focus?.({ preventScroll: true });
@@ -1609,7 +1869,7 @@ globalThis.tabctlPage ??= (() => {
       }
       element.dispatchEvent(new KeyboardEvent("keyup", init));
     });
-    return { done: `pressed ${key} in ${describe(element)}`, ...outcome };
+    return { done, ...outcome };
   }
 
   // What Firefox does for a real Enter in a field.

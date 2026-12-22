@@ -195,6 +195,7 @@ async function bringForward(found, url) {
     // address; the tab still comes forward.
     await browser.tabs.update(found.id, { active: true });
     await browser.windows.update(found.windowId, { focused: true });
+    noteShown(found.id);
   }
   return { tab: describeTab({ ...found, url: address }), created: false };
 }

@@ -6,7 +6,7 @@ user's part, clicking the toolbar button and answering Firefox's prompt
 and tabctl's panel, is done in Firefox's own windows through Marionette,
 which this scratch Firefox is started with for that alone.
 
-Usage: scripts/check-page [--keep] [page | tab | ways]
+Usage: scripts/check-page [--keep] [page | tab | ways | allow]
 (one part only; --keep leaves the scratch dir)
 """
 
@@ -215,6 +215,63 @@ CLICK = ("click",)
 ENTER = ("type", "x", "--enter")
 FAR = "OTHER/leak"
 HELD_WAYS = {
+    "Blank frame far": (
+        CLICK,
+        """<iframe name="blank" id="empty"></iframe><form id="x1"
+        action="OTHER/leak" method="post" target="blank"></form>
+        <button type="button" onclick="x1.submit()"
+        >Blank frame far</button>""",
+    ),
+    "Blank frame own": (
+        CLICK,
+        """<form id="x2" action="/sent" method="post" target="blank"></form>
+        <button type="button" onclick="x2.submit()"
+        >Blank frame own</button>""",
+    ),
+    "Other frame far": (
+        CLICK,
+        """<iframe name="other" src="OTHER/inner"></iframe><form id="x3"
+        action="OTHER/leak" method="post" target="other"></form>
+        <button type="button" onclick="x3.submit()"
+        >Other frame far</button>""",
+    ),
+    "New frame far": (
+        CLICK,
+        """<form id="x4" action="OTHER/leak" method="post" target="n4"></form>
+        <button type="button"
+        onclick="const f = document.createElement('iframe'); f.name = 'n4';
+        document.body.append(f); x4.submit()"
+        >New frame far</button>""",
+    ),
+    "In blank frame far": (
+        CLICK,
+        """<button type="button"
+        onclick="empty.contentDocument.body.innerHTML =
+        '<form action=OTHER/leak method=post></form>';
+        empty.contentDocument.forms[0].submit()"
+        >In blank frame far</button>""",
+    ),
+    "In new frame far": (
+        CLICK,
+        """<button type="button"
+        onclick="const f = document.createElement('iframe');
+        document.body.append(f);
+        const d = f.contentDocument; d.body.innerHTML =
+        '<form action=OTHER/leak method=post></form>'; d.forms[0].submit()"
+        >In new frame far</button>""",
+    ),
+    "Bare way": (
+        CLICK,
+        """<form id="bare" action="/sent" method="post" target=""></form>
+        <button type="button" onclick="bare.submit()"
+        >Bare way</button>""",
+    ),
+    "Into frame": (
+        ("select", "b"),
+        """<form action="/setpref" method="post" target="blank"><select
+        aria-label="Into frame" onchange="this.form.submit()"><option>a
+        <option>b</select></form>""",
+    ),
     "Math far": (
         CLICK,
         f'<math><mtext href="{FAR}">Math far</mtext></math>',
@@ -287,18 +344,45 @@ HELD_WAYS = {
         </form>""",
     ),
 }
-# Firefox tells of these only after the click is over, so nothing shows
-# that they are the click's doing: they are stopped, without asking.
+# These are stopped and nobody is asked: nothing shows for certain that
+# they are the click's doing, or that there is something to let go on.
 STOPPED_WAYS = {
-    "Frame bare": (
+    "Written frame far": (
         CLICK,
-        """<iframe id="inner" src="/inner"></iframe><button onclick=
-        "inner.contentDocument.forms[0].submit()">Frame bare</button>""",
+        """<button type="button"
+        onclick="const f = document.createElement('iframe');
+        document.body.append(f);
+        const d = f.contentDocument; d.write(
+        '<form action=OTHER/leak method=post></form>'); d.forms[0].submit()"
+        >Written frame far</button>""",
     ),
-    "Bare way": (
+    "Written later far": (
         CLICK,
-        """<form id="bare" action="/sent" method="post"></form>
-        <button onclick="bare.submit()">Bare way</button>""",
+        """<button type="button"
+        onclick="const f = document.createElement('iframe');
+        document.body.append(f);
+        const d = f.contentDocument; d.write(
+        '<form action=OTHER/leak method=post></form>');
+        setTimeout(() => d.forms[0].submit())"
+        >Written later far</button>""",
+    ),
+    "Link into frame far": (
+        CLICK,
+        """<iframe name="blank"></iframe><a id="into" target="blank"
+        href="OTHER/leak"></a><button type="button" onclick="into.click()"
+        >Link into frame far</button>""",
+    ),
+    "Link into tab far": (
+        CLICK,
+        """<a id="tab" target="_blank" href="OTHER/leak"
+        ></a><button type="button" onclick="tab.click()"
+        >Link into tab far</button>""",
+    ),
+    "Sent much later": (
+        CLICK,
+        """<form id="late" action="/sent" method="post"></form><button
+        onclick="setTimeout(() => late.submit(), 100)">Sent much later
+        </button>""",
     ),
 }
 FREE_WAYS = {
@@ -367,6 +451,16 @@ FREE_WAYS = {
         <input type="search" aria-label="Look for">
         <button>Submit</button></form>""",
     ),
+    "Counts only": (
+        CLICK,
+        """<form id="counts" action="/sent" method="post"></form>
+        <button type="button" onclick="new FormData(counts)">Counts only
+        </button>""",
+    ),
+    "Share usage data": (
+        CLICK,
+        '<button role="switch">Share usage data</button>',
+    ),
     "Rename": (CLICK, "<slotted-button><span>Rename</span></slotted-button>"),
 }
 COMPONENTS = """<script>
@@ -419,7 +513,33 @@ LATER_PAGE = f"""<!doctype html><title>Later</title>
   onkeydown="note('two:' + event.key)"></textarea>
 <form id="pay" action="OTHER/pay" method="post"></form>
 <button onclick="note('paid'); pay.requestSubmit()">Pay</button>
+<form id="query" action="/i.php?do=save_draft" method="post">
+  <button>Save</button></form>
+<ul><li id="row">Spam offer <button>Delete it</button></li></ul>
+<form id="checked" action="/checked" method="post" onsubmit="
+  if (!this.ok) {{ event.preventDefault(); this.ok = true;
+    setTimeout(() => this.requestSubmit(), 600) }}"><button>Check</button>
+</form>
+<iframe name="posts" src="/second"></iframe>
+<form action="/framed" method="post" target="posts"><button>Framed</button>
+</form>
 """
+
+
+# What the user does in the tab himself, after an agent has acted.
+MINE_PAGE = """<!doctype html><title>Mine</title>
+<style>button, iframe { position: absolute; left: 0; width: 300px;
+  height: 80px; border: 0 }</style>
+<button style="top: 0" onclick="setTimeout(() => mine.submit(), 700)"
+  >Mine</button>
+<iframe style="top: 100px" src="OTHER/widget"></iframe>
+<button style="top: 200px">Next step</button>
+<form id="mine" action="/mine-sent" method="post"></form>
+<script>onmessage = () => setTimeout(() => mine.requestSubmit(), 700)
+</script>"""
+WIDGET_PAGE = """<!doctype html><body style="margin: 0">
+<button style="width: 300px; height: 80px"
+  onclick="parent.postMessage(1, '*')">Widget</button>"""
 
 
 class Site(http.server.BaseHTTPRequestHandler):
@@ -436,6 +556,8 @@ class Site(http.server.BaseHTTPRequestHandler):
         "/free": make_page(FREE_WAYS),
         "/stopped": make_page(STOPPED_WAYS),
         "/later": LATER_PAGE,
+        "/mine": MINE_PAGE,
+        "/widget": WIDGET_PAGE,
         "/inner": '<form action="OTHER/leak" method="post"></form>',
     }
 
@@ -521,6 +643,34 @@ class Browser:
             "PopupNotifications.panel.firstElementChild[arguments[0]].click()",
             which,
         )
+
+    def click_in_page(self, x: int, y: int) -> None:
+        """A real click at a point of the page on show."""
+        left, top = self.run(
+            "const box = gBrowser.selectedBrowser.getBoundingClientRect();"
+            "return [box.left, box.top]"
+        )
+        at = {"x": int(left) + x, "y": int(top) + y, "origin": "viewport"}
+        actions = [
+            {"type": "pointerMove", "duration": 0, **at},
+            {"type": "pointerDown", "button": 0},
+            {"type": "pointerUp", "button": 0},
+        ]
+        mouse = {"type": "pointer", "id": "mouse", "actions": actions}
+        self._send("WebDriver:PerformActions", {"actions": [mouse]})
+
+    def click_in_frame(self, url: str) -> None:
+        """A real click on the button in the first frame of the page
+        at url; in another site's, chrome's own clicks do not arrive."""
+        self._send("Marionette:SetContext", {"value": "content"})
+        for handle in self._send("WebDriver:GetWindowHandles", {}):
+            self._send("WebDriver:SwitchToWindow", {"handle": handle})
+            if self._send("WebDriver:GetCurrentURL", {})["value"] == url:
+                break
+        self._send("WebDriver:SwitchToFrame", {"id": 0})
+        self.click("button")
+        self._send("WebDriver:SwitchToFrame", {"id": None})
+        self._send("Marionette:SetContext", {"value": "chrome"})
 
     def press_shortcut(self) -> None:
         """Give tabctl's button a shortcut, as about:addons does, and
@@ -685,6 +835,16 @@ def check_ways_part(
     assert "no tab is handed over" in page(env, "ls")
     hand_over(browser, prompt=True)
     check_ways(env, sites[0])
+
+
+def check_allow_part(
+    env: dict, browser: Browser, sites: list[str], _far: str
+) -> None:
+    """What an Allow does, and what the user does in the tab himself."""
+    open_tab(env, f"{sites[0]}/form")
+    hand_over(browser, prompt=True)
+    check_shown(env, browser, sites[0])
+    check_mine(env, browser, sites[0])
     check_later(env, browser, sites[0])
 
 
@@ -709,7 +869,7 @@ def try_ways(
         if out.returncode != (HELD if held else 0) or unsaid:
             wrong.append(f"{label}: {out.returncode} {said}")
         if out.returncode == HELD:
-            page(env, "cancel")
+            ask_socket(env, "page-cancel", {})
     return wrong
 
 
@@ -725,6 +885,60 @@ def check_ways(env: dict, here: str) -> None:
     sent = [x for x in Site.loads[before:] if not x.endswith(allowed)]
     assert not wrong and not sent, "\n".join([*wrong, *sent])
     print("ok: what sends or leaves is held however it is made, no more")
+
+
+def check_shown(env: dict, browser: Browser, here: str) -> None:
+    """What the panel names is compared in full before it is done, and
+    is then done to the end."""
+    page(env, "go", f"{here}/later")
+    text = page(env, "read")
+    for label, change, shown, then in (
+        (
+            '"Save"',
+            "query.action = '/i.php?do=delete_account'",
+            "/i.php?do=save_draft",
+            "/i.php?do=delete_account",
+        ),
+        (
+            '"Delete it"',
+            "row.firstChild.data = 'Contract from the bank '",
+            "Spam offer",
+            "Contract from the bank",
+        ),
+    ):
+        before = len(Site.loads)
+        said = page(env, "click", ref_of(text, label), status=HELD)
+        assert shown in said, said
+        run_in_page(browser, f"content.eval({json.dumps(change)})")
+        browser.answer_panel("allow")
+        said = page(env, "wait", "--answer", status=HELD)
+        assert then in said and len(Site.loads) == before, said
+        page(env, "cancel")
+    for label, sent in (('"Framed"', "/framed"), ('"Check"', "/checked")):
+        before = len(Site.loads)
+        page(env, "click", ref_of(text, label), status=HELD)
+        browser.answer_panel("allow")
+        page(env, "wait", "--answer")
+        wait_for(sent, lambda n=before: len(Site.loads) > n, 5)
+        assert Site.loads[before:] == [f"POST {urlsplit(here).netloc}{sent}"]
+    print("ok: what is allowed is just what was shown, and gets done")
+
+
+def check_mine(env: dict, browser: Browser, here: str) -> None:
+    """After an agent has acted, the page still does what the user's own
+    clicks ask of it, also those in another site's frame."""
+    clicks = (
+        lambda: browser.click_in_page(150, 40),
+        lambda: browser.click_in_frame(f"{here}/mine"),
+    )
+    for click in clicks:
+        page(env, "go", f"{here}/mine")
+        page(env, "click", ref_of(page(env, "read"), "Next step"))
+        before = len(Site.loads)
+        click()
+        wait_for("the user's form", lambda n=before: len(Site.loads) > n, 5)
+        assert "/mine-sent" in Site.loads[-1], Site.loads[before:]
+    print("ok: the user's own clicks in the page work as before")
 
 
 def check_later(env: dict, browser: Browser, here: str) -> None:
@@ -818,6 +1032,7 @@ PARTS = {
     "page": check_page_part,
     "tab": check_tab_part,
     "ways": check_ways_part,
+    "allow": check_allow_part,
 }
 
 

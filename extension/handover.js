@@ -43,9 +43,23 @@ function noteCommand() {
   lastCommandAt = Date.now();
 }
 
+function noteShown(tabId) {
+  shown = { tabId, at: Date.now() };
+}
+
+// A tab that was active in its window already comes forward with that.
+browser.windows.onFocusChanged.addListener(async (windowId) => {
+  if (windowId !== -1 && Date.now() - lastCommandAt < SHOWN_MS) {
+    const [tab] = await browser.tabs.query({ active: true, windowId });
+    if (tab) {
+      noteShown(tab.id);
+    }
+  }
+});
+
 browser.tabs.onActivated.addListener(({ tabId }) => {
   if (Date.now() - lastCommandAt < SHOWN_MS) {
-    shown = { tabId, at: Date.now() };
+    noteShown(tabId);
   }
 });
 
@@ -100,6 +114,7 @@ async function handOver(tab) {
     answer: null,
   };
   handed.set(tab.id, entry);
+  await listenInFrames();
   try {
     if (now.pinned) {
       await browser.tabs.update(tab.id, { pinned: false });
@@ -127,6 +142,7 @@ async function takeBack(tabId, { restore = true } = {}) {
   }
   handed.delete(tabId);
   showState(tabId);
+  listenInFrames();
   // What page.js still stops in the page is the user's business again.
   browser.scripting
     .executeScript({
@@ -157,7 +173,39 @@ async function takeBack(tabId, { restore = true } = {}) {
   }
 }
 
-browser.tabs.onRemoved.addListener((tabId) => handed.delete(tabId));
+browser.tabs.onRemoved.addListener((tabId) => {
+  handed.delete(tabId);
+  listenInFrames();
+});
+
+// Has frames.js run in new frames of the sites that agents work on, and
+// nowhere once no tab is handed over.
+async function listenInFrames() {
+  const origins = [...handed.values()].flatMap((entry) => [...entry.origins]);
+  const matches = [...new Set(origins.flatMap((o) => accessTo(o).origins))];
+  const { scripting } = browser;
+  try {
+    const [known] = await scripting.getRegisteredContentScripts();
+    if (matches.length === 0) {
+      await (known && scripting.unregisterContentScripts());
+      return;
+    }
+    const script = {
+      id: "frames",
+      js: ["frames.js"],
+      matches,
+      allFrames: true,
+      matchOriginAsFallback: true,
+      runAt: "document_start",
+      persistAcrossSessions: false,
+    };
+    await (known
+      ? scripting.updateContentScripts([script])
+      : scripting.registerContentScripts([script]));
+  } catch (error) {
+    console.warn("tabctl: cannot listen in new frames:", error.message);
+  }
+}
 // A tab dragged to a window of its own leaves its group without an update.
 browser.tabs.onAttached.addListener((tabId) => {
   if (handed.has(tabId)) {
@@ -436,6 +484,7 @@ async function settle(tabId) {
   let result = null;
   if (question.origin) {
     entry.origins.add(question.origin);
+    await listenInFrames();
   }
   try {
     if (question.kind === "go") {
