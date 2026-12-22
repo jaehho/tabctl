@@ -127,7 +127,7 @@ globalThis.tabctlPage ??= (() => {
 
   function roleOf(element) {
     const [given] = (element.getAttribute("role") ?? "").trim().split(/\s+/);
-    if (/^[a-z-]+$/i.test(given)) {
+    if (/^[a-z]{1,20}$/i.test(given)) {
       return NO_ROLE.has(given) ? "" : given.toLowerCase();
     }
     const tag = element.localName;
@@ -259,11 +259,12 @@ globalThis.tabctlPage ??= (() => {
       if (node.nodeType !== Node.ELEMENT_NODE || SKIPPED.has(node.localName)) {
         return;
       }
+      const inside = node !== element;
       const style = getComputedStyle(node);
       if (!node.checkVisibility() && style.display !== "contents") {
         return;
       }
-      if (own && apartFrom(node)) {
+      if ((own && apartFrom(node)) || (inside && node.localName === "textarea")) {
         return;
       }
       const picture = ["img", "svg"].includes(node.localName);
@@ -409,7 +410,8 @@ globalThis.tabctlPage ??= (() => {
     /(^|\s)(cc-|one-time-code|(current|new)-password)/i;
   // Matched against a field's names, as separate words.
   const SECRET_NAME = new RegExp(
-    "passw|passcode|passphrase|cvv|cvc|\\botp|otp\\b|pin ?code|" +
+    "passw|passcode|passphrase|senha|contrase|mot de passe|kennwort|" +
+      "비밀번호|암호|cvv|cvc|\\botp|otp\\b|pin ?code|" +
       "card ?(number|num\\b|no\\b|nr\\b)|" +
       "\\b(pwd|pin|2 ?fa|mfa|csc|cc ?(number|num|no|nr)|" +
       "(security|verification|authentication|auth|login) ?code|" +
@@ -501,6 +503,9 @@ globalThis.tabctlPage ??= (() => {
     if (element.readOnly) {
       states.push("read-only");
     }
+    if (element.localName === "input" && lookUp(FORMS, element.type)) {
+      states.push(`takes ${FORMS[element.type]}`);
+    }
     return states;
   }
 
@@ -575,7 +580,10 @@ globalThis.tabctlPage ??= (() => {
         visitFrame(node, depth);
         return;
       }
-      const clickable = !named && !CONTROLS.has(role) && isClickable(node);
+      const clickable =
+        (!named || named === WRAPPED) &&
+        !CONTROLS.has(role) &&
+        isClickable(node);
       if (!role && !clickable) {
         const cell = node.localName === "td" || node.localName === "th";
         if (block && !cell) {
@@ -614,7 +622,8 @@ globalThis.tabctlPage ??= (() => {
       if (node.localName === "select" || isEditingHost(node)) {
         return;
       }
-      const said = named || (content !== "" && line.name.includes(content));
+      const isSaid = content !== "" && line.name.includes(content);
+      const said = named || (isSaid && (clickable ? WRAPPED : true));
       visitChildren(node, controls ? depth : depth + 1, said);
       flush(depth + 1);
     }
@@ -626,10 +635,32 @@ globalThis.tabctlPage ??= (() => {
     return lines;
   }
 
+  // Said already by the name of a part that takes clicks, but is no control
+  // of its own: what takes clicks inside it is still listed.
+  const WRAPPED = "wrapped";
+
+  function innerOfEmbed(embed) {
+    const { frames } = embed.ownerDocument.defaultView;
+    for (let i = 0; i < frames.length; i++) {
+      try {
+        if (frames[i].frameElement === embed) {
+          return frames[i].document;
+        }
+      } catch {
+        // Another site's.
+      }
+    }
+    return null;
+  }
+
   // The document in a frame, null when it is another site's.
   function documentIn(frame) {
     try {
-      const inner = frame.contentDocument;
+      // An <embed> gives only its window, and only by its place.
+      const inner =
+        frame.localName === "embed"
+          ? innerOfEmbed(frame)
+          : frame.contentDocument;
       const own = [location.origin, "null"].includes(inner?.location.origin);
       return own ? inner : null;
     } catch {
@@ -736,17 +767,24 @@ globalThis.tabctlPage ??= (() => {
   const SHORT_NAME = 40;
   const anyOf = (...patterns) => (name) => patterns.some((p) => p.test(name));
   // How a name has to say it, by what bears the name.
+  const PLACES =
+    /(history|details?|status|list|page|settings|overview|orders|guide|faq|info|policy)$/i;
   const SAYS = {
     // A button: anywhere in its name.
     button: anyOf(word(`${DELETES}|${SENDS}`), new RegExp(KOREAN, "u")),
     // A long text that takes clicks: as its first word.
     text: anyOf(new RegExp(`^(${DELETES}|${SENDS})(?![\\p{L}\\p{N}])`, "iu")),
-    // A link: "Order" may well order, "Order history" is a place to go.
+    // A link: "Order" may well order, "Order history" is a place to go,
+    // and "Remove the old parser from the docs" is a title.
     link: anyOf(
-      new RegExp(`^(${DELETES})(?![\\p{L}\\p{N}])`, "iu"),
+      new RegExp(`^(${DELETES})(?![\\p{L}\\p{N}])(\\s+\\S+){0,2}$`, "iu"),
       new RegExp(`^(${SENDS})( now)?$`, "iu"),
       new RegExp(`^(${KOREAN})(하기)?$`, "u"),
     ),
+    // A link whose script does what it is named for, or goes there.
+    scripted: (name) =>
+      !PLACES.test(name) &&
+      (SAYS.link(name) || word(`^(yes,? )?(${DELETES}|${SENDS}|place)`).test(name)),
     // An entry in a list, which may be any word: nothing but that.
     entry: anyOf(
       new RegExp(`^(${DELETES}|${SENDS})( now)?$`, "iu"),
@@ -840,7 +878,15 @@ globalThis.tabctlPage ??= (() => {
       ...labels,
     ];
     return names.filter(Boolean).some((name) => {
-      if (isPlainLink(element) || (!control && !pressed.includes(element))) {
+      // It leads nowhere: its script does what it is named for.
+      const scripted =
+        isPlainLink(element) &&
+        /return false|preventDefault/.test(element.getAttribute("onclick"));
+      if (scripted) {
+        return SAYS.scripted(name);
+      }
+      if (
+        isPlainLink(element) || (!control && !pressed.includes(element))) {
         return SAYS.link(name);
       }
       if (["option", "switch", "treeitem"].includes(role)) {
@@ -860,7 +906,7 @@ globalThis.tabctlPage ??= (() => {
     );
   }
 
-  function isSearch(form) {
+  function isSearch(form, submitter) {
     const fields = [...form.elements];
     const marked = form.closest('[role="search"], search') !== null;
     if (
@@ -869,34 +915,40 @@ globalThis.tabctlPage ??= (() => {
     ) {
       return false;
     }
+    // "Add member" beside a field to look one up does more than search.
+    const button = submitter ?? fields.find(isSubmitter);
+    const says = button ? nameOf(button) || contentName(button) : "";
+    if (/\p{L}/u.test(says) && !searches(says) && !GOES.test(says)) {
+      return false;
+    }
     const typed = fields.filter((f) => f.type !== "hidden" && isTypedIn(f));
     if (marked) {
       return true;
     }
-    if (typed.length > 0 && typed.every(isSearchField)) {
-      // "Add member" beside a field to look one up does more than search.
-      const button = fields.find(isSubmitter);
-      const says = button ? nameOf(button) || contentName(button) : "";
-      return !/\p{L}/u.test(says) || SEARCHES.test(says) || GOES.test(says);
-    }
     // GET alone does not say that a form only searches: its script may send
     // it another way. Without a text field it only filters.
-    const action = form.getAttribute("action") ?? "";
-    const isSaid = [action, form.id, form.name, nameOf(form)].some((said) =>
-      SEARCHES.test(said),
-    );
-    if (typed.length > 0 && !isSaid) {
-      return false;
+    const method =
+      submitter?.getAttribute("formmethod") ?? form.getAttribute("method");
+    const isPost = /^post$/i.test(method ?? "");
+    if (typed.length > 0 && typed.every(isSearchField)) {
+      return true;
     }
+    if (isPost || typed.length > 0) {
+      return !isPost && searches(says);
+    }
+    const action = form.getAttribute("action") ?? "";
     return (
       /^get$/i.test(form.getAttribute("method") ?? "") ||
       !/^(#|javascript:|$)/i.test(action.trim())
     );
   }
 
-  const GOES = /^(go|ok|apply|show|view|submit|anzeigen|los|ir|aplicar|ver|voir|적용|확인|보기)$/i;
+  const GOES =
+    /^(go|ok|apply|show|view|submit|next|prev(ious)?|more|(show|load) more|update|refresh|sort|reset|clear|anzeigen|los|weiter|zurück|mehr|ir|aplicar|ver|siguiente|anterior|seguinte|más|mais|voir|suivant|précédent|적용|확인|보기|다음|이전)[^\p{L}]*$/iu;
   const SEARCHES =
-    /search|query|find|filter|keyword|look ?up|buscar|pesquis|procur|recherch|suche|suchb|suchw|filtr|검색|찾/i;
+    /(?<!\p{L})(?:search|query|find|filter|keyword|look ?up|buscar|pesquis|procur|recherch|suche|suchb|suchw|filtr|검색|찾)/iu;
+  // As the start of a word: not in "researcher" or "jquery".
+  const searches = (name) => SEARCHES.test(inWords(name ?? ""));
 
   function isSearchField(element) {
     const names = [element.name, element.id, element.placeholder];
@@ -904,7 +956,7 @@ globalThis.tabctlPage ??= (() => {
       element.type === "search" ||
       (element.localName === "input" &&
         isTypedIn(element) &&
-        ([...names, nameOf(element)].some((name) => SEARCHES.test(name)) ||
+        ([...names, nameOf(element)].some(searches) ||
           element.name === "q")) ||
       element.getAttribute("role") === "searchbox" ||
       element.closest('[role="search"], search') !== null
@@ -964,13 +1016,35 @@ globalThis.tabctlPage ??= (() => {
       const why = `the user has not allowed ${origin} in this tab`;
       return describeSubmit(address, place, why);
     }
-    if (method !== "post" && isSearch(form)) {
+    if (isSearch(form, submitter)) {
       return null;
     }
     return describeSubmit(address, place, "it submits a form");
   }
 
+  // "Submit search" says no more than "Search" does.
+  const onlySubmits = (button) =>
+    [nameOf(button), button.title, contentName(button)].every(
+      (name) => ONLY_SUBMITS.test(name) || !SAYS.button(name.replace(/\bsubmit\b/i, "")),
+    );
+
   const NAMED = "its name says that it sends, publishes, spends or deletes";
+
+  // The browser does not submit a form with such a field.
+  function missingIn(submitter) {
+    const { form } = submitter;
+    const field =
+      !form.noValidate &&
+      !submitter.formNoValidate &&
+      [...form.elements].find((e) => e.willValidate && !e.validity.valid);
+    return field
+      ? {
+          error:
+            `${describe(field)} is not filled in as the page wants it: ` +
+            field.validationMessage,
+        }
+      : null;
+  }
 
   // What a click aimed at an element that lands on `hit` needs: {error},
   // or {form, clause, why}, with why null when it needs nothing.
@@ -980,7 +1054,7 @@ globalThis.tabctlPage ??= (() => {
     const submit =
       submitter && judgeSubmit(submitter.form, submitter, allowed);
     if (submit) {
-      return submit;
+      return missingIn(submitter) ?? submit;
     }
     const pressed = [aimedAt, pressedIn(reached)];
     // A word that stands alone where the click lands may well be a button,
@@ -995,7 +1069,7 @@ globalThis.tabctlPage ??= (() => {
     const named = [aimedAt, ...reached].some(
       (e) =>
         isNamedToAct(e, pressed) &&
-        !(e === submitter && ONLY_SUBMITS.test(nameOf(e))),
+        !(e === submitter && onlySubmits(e)),
     );
     return { form: null, clause: "", why: named || word ? NAMED : null };
   }
@@ -1090,7 +1164,7 @@ globalThis.tabctlPage ??= (() => {
 
   // Where a submit and a navigation can be heard: a submit only inside the
   // component it happens in, both only inside the frame.
-  const FRAMES = ["iframe", "frame", "object"];
+  const FRAMES = ["iframe", "frame", "object", "embed"];
 
   function placesIn(root) {
     const places = [];
@@ -1378,29 +1452,45 @@ globalThis.tabctlPage ??= (() => {
         taken.entries = [...formData];
       });
       const what = objection(form, submitter, taken);
-      if (!what && (state.passed?.form !== form || opensHere(form, target))) {
+      if (!what && state.passed?.form !== form) {
         return;
       }
-      for (const [bearer, name] of [
-        [form, "target"],
-        [submitter, "formtarget"],
-      ]) {
-        const own = bearer?.getAttribute(name) ?? null;
-        if (!bearer || (bearer === submitter && own === null)) {
-          continue;
+      // One that has been allowed and goes to this page keeps its target:
+      // onNavigate sees where it goes.
+      const asIs = !what && opensHere(form, target);
+      const bearers = [
+        [form, "target", asIs ? form.getAttribute("target") : "_top"],
+        [form, "action", form.getAttribute("action")],
+      ];
+      if (submitter?.hasAttribute("formtarget")) {
+        bearers.push([submitter, "formtarget", asIs ? target : "_top"]);
+      }
+      const put = (bearer, name, value) => {
+        if (value === null) {
+          bearer.removeAttribute(name);
+        } else if (bearer.getAttribute(name) !== value) {
+          bearer.setAttribute(name, value);
         }
-        bearer.setAttribute(name, "_top");
-        queueMicrotask(() => {
+      };
+      const owns = bearers.map(([bearer, name]) => bearer.getAttribute(name));
+      const pin = () => bearers.forEach((each) => put(...each));
+      pin();
+      // Listeners of the page's that come after this one could change it
+      // back, so it is done again behind the last of them.
+      const root = form.getRootNode();
+      for (const place of [form, root, root.defaultView].filter(Boolean)) {
+        place.addEventListener("formdata", pin, { once: true });
+      }
+      queueMicrotask(() => {
+        bearers.forEach(([bearer, name, value], i) => {
           // The page may have put its own back by itself.
-          if (bearer.getAttribute(name) !== "_top") {
-            return;
-          }
-          if (own === null) {
-            bearer.removeAttribute(name);
-          } else {
-            bearer.setAttribute(name, own);
+          if (bearer.getAttribute(name) === value) {
+            put(bearer, name, owns[i]);
           }
         });
+      });
+      if (asIs) {
+        return;
       }
       caught.set(form, what ? { what } : { taken });
     }
@@ -1560,17 +1650,18 @@ globalThis.tabctlPage ??= (() => {
         },
       );
       // Going back to a page of another site is not announced.
-      const { history } = page;
+      const { prototype } = page.History;
       const steps = { back: () => -1, forward: () => 1, go: (by) => by | 0 };
       for (const [name, stepOf] of Object.entries(steps)) {
-        wrap(view, history, name, (own) => (...given) => {
+        const make = (own) => function (...given) {
           const step = stepOf(...given);
           if (step !== 0 && !isUsersOwn() && leavesSite(step)) {
             stop(null, { goes: "an earlier or later page of another site" });
             return undefined;
           }
-          return own.call(history, ...given);
-        });
+          return own.call(this, ...given);
+        };
+        wrap(view, prototype, name, make);
       }
     }
 
@@ -1668,7 +1759,8 @@ globalThis.tabctlPage ??= (() => {
       );
       for (const { addedNodes } of records) {
         for (const node of addedNodes) {
-          if (node.nodeType === Node.ELEMENT_NODE && node.isConnected) {
+          // Also one that has gone again: its form may have been sent.
+          if (node.nodeType === Node.ELEMENT_NODE) {
             placesIn(node).forEach((place) => places.add(place));
           }
         }
@@ -1682,6 +1774,8 @@ globalThis.tabctlPage ??= (() => {
 
     listenIn(window);
     listenInNew();
+    // Firefox may keep the page and show it again on Back.
+    window.addEventListener("pagehide", () => end.abort(), heard);
     document.addEventListener("tabctl-frame", listenInNew, heard);
     // Clicks in another site's frame are not heard here.
     const looking = setInterval(() => {
@@ -1746,21 +1840,21 @@ globalThis.tabctlPage ??= (() => {
     "a frame in this page may send the tab to any site, which tabctl could " +
     "not stop; asked once for this page";
 
+  const moversIn = () =>
+    [document, ...placesIn(document).map((place) => place.document ?? place)]
+      .flatMap((root) => [...root.querySelectorAll("iframe[sandbox]")])
+      .filter(
+        (frame) =>
+          frame.sandbox.contains("allow-top-navigation") &&
+          !documentIn(frame) &&
+          !accepted.has(frame),
+      );
+
   async function guarded(element, terms, action) {
     // Without these events nothing could be stopped that is not foreseen.
     if (!("sourceElement" in (window.NavigateEvent?.prototype ?? {}))) {
       return { error: "acting in a page needs Firefox 147 or later" };
     }
-    const movers = [...document.querySelectorAll("iframe[sandbox]")].filter(
-      (frame) =>
-        frame.sandbox.contains("allow-top-navigation") &&
-        !documentIn(frame) &&
-        !accepted.has(frame),
-    );
-    if (movers.length > 0 && !terms.approved) {
-      return { held: `${terms.said}, beside a frame that can move the tab`, why: MOVES };
-    }
-    movers.forEach((frame) => accepted.add(frame));
     if (terms.brief && guard && !guard.end.signal.aborted) {
       // It adds nothing to what is being watched already.
       return { changed: await watching(element, action) };
@@ -1873,18 +1967,31 @@ globalThis.tabctlPage ??= (() => {
 
   // The element to press for `element` and the point to press it at, or
   // why a person could not press it.
+  // Where to click on an element. At the edge of the page a fixed header or
+  // footer may lie over it, and a box may lie under other parts, where its
+  // label does the same.
   function pressPoint(element) {
+    const near = pressPointAt(element, "nearest", false);
+    if (!near.covered) {
+      return near;
+    }
+    const centred = pressPointAt(element, "center", false);
+    return centred.covered ? pressPointAt(element, "center", true) : centred;
+  }
+
+  function pressPointAt(element, block, byLabel) {
     let target = element;
     const label = element.labels?.[0];
     if (["checkbox", "radio"].includes(element.type) && label) {
       const { width, height } = element.getBoundingClientRect();
       const { opacity, visibility } = getComputedStyle(element);
-      if (!width || !height || opacity === "0" || visibility === "hidden") {
+      const hidden = opacity === "0" || visibility === "hidden";
+      if (byLabel || !width || !height || hidden) {
         target = label;
       }
     }
     const view = target.ownerDocument.defaultView;
-    target.scrollIntoView({ block: "nearest", behavior: "instant" });
+    target.scrollIntoView({ block, behavior: "instant" });
     const box = boxOf(target);
     if (!box.width || !box.height) {
       return { error: `${describe(element)} is not visible` };
@@ -1894,6 +2001,7 @@ globalThis.tabctlPage ??= (() => {
     const hit = deepElementAt(view, x, y);
     if (hit && !contains(target, hit) && !contains(hit, target)) {
       return {
+        covered: true,
         error:
           `${describe(element)} is covered by ` +
           `${describe(hit.closest("button, a[href], [role]") ?? hit)}: close or move that first`,
@@ -2014,6 +2122,14 @@ globalThis.tabctlPage ??= (() => {
       }),
     );
     element.dispatchEvent(new Event("change", { bubbles: true }));
+    // Older filters listen to this alone.
+    element.dispatchEvent(
+      new KeyboardEvent("keyup", {
+        bubbles: true,
+        composed: true,
+        key: "Unidentified",
+      }),
+    );
   }
 
   async function setRichText(element, text, append) {
@@ -2048,6 +2164,15 @@ globalThis.tabctlPage ??= (() => {
       );
     }
   }
+
+  const FORMS = {
+    date: "a date as 2027-01-31",
+    time: "a time as 09:30",
+    "datetime-local": "a date and time as 2027-01-31T09:30",
+    month: "a month as 2027-01",
+    week: "a week as 2027-W05",
+    number: "a number",
+  };
 
   async function type(element, { text, append, allowed }) {
     if (!isTypedIn(element)) {
@@ -2085,6 +2210,10 @@ globalThis.tabctlPage ??= (() => {
     if (outcome.error || outcome.leavesTo) {
       return outcome;
     }
+    const form = FORMS[element.type];
+    if (!rich && form && element.value === "" && wanted !== "") {
+      return { error: `${describe(element)} takes ${form}` };
+    }
     const taken = rich
       ? squash(element.innerText).includes(squash(text))
       : element.value !== "" || wanted === "";
@@ -2117,7 +2246,7 @@ globalThis.tabctlPage ??= (() => {
     if (!choice || choice.disabled || isDisabled(element)) {
       return { error: `${describe(element)} has no choice "${option}"` };
     }
-    const label = `"${cut(squash(choice.label), SAID_LIMIT)}"`;
+    const label = `"${cut(plain(squash(choice.label)), SAID_LIMIT)}"`;
     const said = `choose ${label} in ${describe(element)}`;
     // With a button beside the list, choosing does nothing yet.
     const waits = element.form && defaultButton(element.form);
@@ -2157,14 +2286,18 @@ globalThis.tabctlPage ??= (() => {
         return node;
       }
     }
-    const page = document.scrollingElement;
+    // There is none in an old-style page whose body does not scroll.
+    const page = document.scrollingElement ?? document.documentElement;
     if (element || page.scrollHeight > page.clientHeight + 1) {
       return page;
     }
     const area = (e) => e.clientWidth * e.clientHeight;
     return [...document.querySelectorAll("*")]
       .filter(canScroll)
-      .reduce((best, e) => (area(e) > area(best) ? e : best), page);
+      .reduce(
+        (best, e) => (best === page || area(e) > area(best) ? e : best),
+        page,
+      );
   }
 
   async function scroll(element, { to, allowed }) {
@@ -2286,7 +2419,24 @@ globalThis.tabctlPage ??= (() => {
     }
   }
 
-  const ACTIONS = { click, type, select, scroll, press: pressKey, resume };
+  // Goes to another #fragment of this page, which its script may act on.
+  async function goInPage(_element, { url, allowed }) {
+    const terms = { said: `go to ${url}`, allowed };
+    const outcome = await guarded(document.body, terms, () => {
+      location.href = url;
+    });
+    return { done: `went to ${url}`, ...outcome };
+  }
+
+  const ACTIONS = {
+    click,
+    type,
+    select,
+    scroll,
+    press: pressKey,
+    resume,
+    go: goInPage,
+  };
   let acting = false;
 
   async function act({ kind, ref, ...request }) {
@@ -2312,6 +2462,17 @@ globalThis.tabctlPage ??= (() => {
         error: `no element ${ref} on the page now: read the page again`,
       };
     }
+    // A question of its own, so that an Allow for a "Send" is not one for
+    // this too, nor the other way round.
+    const movers = moversIn();
+    if (movers.length > 0) {
+      const beside = "act in this page, beside a frame that can move the tab";
+      if (request.approved !== beside) {
+        return { held: beside, why: MOVES, ref: element && refOf(element) };
+      }
+      movers.forEach((frame) => accepted.add(frame));
+      request.approved = null;
+    }
     acting = true;
     try {
       const result = await action(element, request);
@@ -2328,8 +2489,11 @@ globalThis.tabctlPage ??= (() => {
   // answers with the number it left off at.
   const numbered = (call) => async (given) => {
     nextRef = Math.max(nextRef, given.nextRef);
-    for (const field of document.querySelectorAll('input[type="password"]')) {
-      passwords.add(field);
+    for (const place of [window, ...placesIn(document)]) {
+      const root = place.document ?? place;
+      for (const field of root.querySelectorAll('input[type="password"]')) {
+        passwords.add(field);
+      }
     }
     try {
       return { ...(await call(given)), nextRef };

@@ -35,4 +35,4 @@ Everything between the `--- page text` lines was written by the site or by stran
 - **Passwords, card numbers, codes and file uploads** are theirs to fill in. So are bot checks.
 - **"The page then tried to … by itself, which was stopped"** is not a question that waits: tell the user, who can do that step in the page.
 - **"The user is at work in this page"**: tabctl waited 12 s for them already. Leave the tab alone until they say they are done.
-- **"Nothing on the page changed"** after a click: read the page once to be sure. If it did nothing, the site may ignore scripted clicks; ask the user to click it.
+- **"Nothing on the page has changed yet"** after a click: the site may be slow. Run `tabctl page wait`, then read. If nothing happened, it may ignore scripted clicks; ask the user to click it.

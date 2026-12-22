@@ -100,10 +100,15 @@ async function receive(port, message) {
       throw new Error(`unknown command: ${cmd}`);
     }
     // An act may close the tab too.
-    if (!(cmd in PAGE_HANDLERS) || cmd === "page-act") {
-      noteCommand(); // handover.js
+    const mayShow = !(cmd in PAGE_HANDLERS) || cmd === "page-act";
+    const over = mayShow ? noteCommand() : () => {}; // handover.js
+    let result = null;
+    try {
+      result = await handler(args ?? {});
+    } finally {
+      over();
     }
-    port.postMessage({ id, ok: true, result: await handler(args ?? {}) });
+    port.postMessage({ id, ok: true, result });
   } catch (error) {
     port.postMessage({ id, ok: false, error: String(error.message ?? error) });
   }
@@ -210,6 +215,7 @@ async function openTab(url, origin) {
   if (windowId === undefined) {
     const made = await browser.windows.create({ url });
     rememberOpening(made.tabs[0], url);
+    noteShown(made.tabs[0].id);
     return { tab: describeTab(made.tabs[0]), created: true };
   }
   const tab = await browser.tabs.create({ url, windowId });

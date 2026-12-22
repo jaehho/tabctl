@@ -286,10 +286,11 @@ def describe_act(result: dict) -> str:
     lines = [clean_text(result["done"])]
     if result.get("reads") is not None:
         lines.append(f"the field now reads: {clean_text(result['reads'])}")
-    if not result.get("changed", True):
+    if not result.get("changed", True) and not result.get("loading"):
         lines.append(
-            "nothing on the page changed. Read it to be sure; some sites "
-            "ignore scripted clicks and keys, and then the user has to do it"
+            "nothing on the page has changed yet: `tabctl page wait`, then "
+            "read it. Some sites ignore scripted clicks and keys; if this one "
+            "does, the user has to do it. Don't repeat the action"
         )
     if "url" in result:
         lines.append(describe_place(result))
@@ -393,7 +394,9 @@ def go_to(args: argparse.Namespace, ask: Ask) -> int:
         lambda now, _: not now["loading"] or not now["access"],
         timeout=WAIT_S,
     )
-    return report(args, state, describe_act({"done": "loaded", **state}))
+    return report(
+        args, state, describe_act({"done": "loaded", **state, "changed": True})
+    )
 
 
 def cancel_question(args: argparse.Namespace, ask: Ask) -> int:

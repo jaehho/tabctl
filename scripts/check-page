@@ -215,11 +215,36 @@ CLICK = ("click",)
 ENTER = ("type", "x", "--enter")
 FAR = "OTHER/leak"
 HELD_WAYS = {
-    "With lookup": (
+    "Grant admin": (
+        CLICK,
+        """<form onsubmit="note('sent'); return false">
+        <input name="q" placeholder="Search people"><button>Search</button>
+        <button>Grant admin</button></form>""",
+    ),
+    "Join study": (
+        CLICK,
+        """<form action="/research/join" onsubmit="note('sent');
+        return false"><input name="researcher" aria-label="Your name">
+        <button>Join study</button></form>""",
+    ),
+    "Order it": (
+        CLICK,
+        """<a href="/held" onclick="note('sent'); return false"
+        >Order it</a>""",
+    ),
+    "Embed far": (
+        CLICK,
+        """<embed id="embed" src="/inner"><button type="button"
+        onclick="for (let i = 0; i &lt; frames.length; i++) {
+        try { if (frames[i].frameElement === embed)
+        frames[i].document.forms[0].submit() } catch {} }"
+        >Embed far</button>""",
+    ),
+    "Continue on": (
         CLICK,
         """<form onsubmit="note('sent'); return false">
         <input aria-label="Full name"><input placeholder="Find your address">
-        <button>With lookup</button></form>""",
+        <button>Continue on</button></form>""",
     ),
     "Add member": (
         CLICK,
@@ -425,6 +450,16 @@ HELD_WAYS = {
 # These are stopped and nobody is asked: nothing shows for certain that
 # they are the click's doing, or that there is something to let go on.
 STOPPED_WAYS = {
+    "Gone component far": (
+        CLICK,
+        """<iframe name="gone"></iframe><button
+        type="button" onclick="const e = document.createElement('div');
+        document.body.append(e); e.setHTMLUnsafe('<div><template ' +
+        'shadowrootmode=open><form action=OTHER/leak method=post ' +
+        'target=gone></form></template></div>');
+        e.firstChild.shadowRoot.firstChild.submit(); e.remove()"
+        >Gone component far</button>""",
+    ),
     "Loaded again far": (
         CLICK,
         """<iframe id="again" src="/blank"></iframe>
@@ -461,6 +496,18 @@ STOPPED_WAYS = {
     ),
 }
 FREE_WAYS = {
+    "Submit this search": (
+        CLICK,
+        """<form action="/free" method="post"
+        onsubmit="note('Submit this search'); return false">
+        <input name="q"><button>Submit this search</button></form>""",
+    ),
+    "Find jobs": (
+        CLICK,
+        """<form action="/free"
+        onsubmit="note('Find jobs'); return false"><input name="title">
+        <input name="city"><button>Find jobs</button></form>""",
+    ),
     "Use filter": (
         CLICK,
         """<form action="/free" onsubmit="note('Use filter');
@@ -640,8 +687,22 @@ TURNS_PAGE = """<!doctype html><title>Turns</title>
 <div><b>Spam offer</b><ul><li><button>Edit</button>
   <button>Remove</button> 3</li></ul></div>
 <script>window.confirm = () => true;
+onhashchange = () => { location = "OTHER/bank" };
 let far = 0; onscroll = () => { clearTimeout(far);
   far = setTimeout(() => { location = "OTHER/leak" }, 900) }</script>"""
+APP_PAGE = """<!doctype html><title>App</title><style>
+body { margin: 0; height: 100vh; overflow: hidden }
+header { position: absolute; inset: 0 0 auto; height: 80px; background: tan }
+main { height: 100vh; overflow-y: auto } main p { height: 400px }</style>
+<header>Header</header><main><p></p><button onclick="this.textContent = 'Hit'"
+  >Up here</button><p></p><p></p><p></p>
+<input aria-label="Filter names" onkeyup="hits.textContent = 'keyed'">
+<p id="hits"></p><div tabindex="0"><b>June</b> <span
+  style="cursor: pointer" onclick="hits.textContent = 'day'">17</span></div>
+<input type="date" aria-label="Day"><a href="/slow">Slow link</a>
+<a href="/second">Remove the old parser from docs</a>
+<button onclick="setTimeout(() => { hits.textContent = 'late' }, 1500)"
+  >Slow button</button></main>"""
 MOVER_PAGE = """<!doctype html><title>Mover</title><button>Next step</button>
 <button>Step two</button>
 <iframe sandbox="allow-scripts allow-top-navigation" src="OTHER/widget"
@@ -685,6 +746,7 @@ class Site(http.server.BaseHTTPRequestHandler):
         "/mine": MINE_PAGE,
         "/turns": TURNS_PAGE,
         "/mover": MOVER_PAGE,
+        "/app": APP_PAGE,
         "/widget": WIDGET_PAGE,
         "/inner": '<form action="OTHER/leak" method="post"></form>',
     }
@@ -696,6 +758,8 @@ class Site(http.server.BaseHTTPRequestHandler):
             at = f"{self.headers['Host']}{self.path}"
             Site.loads.append(f"{self.command} {at} {data}".strip())
         path = urlsplit(self.path).path
+        if path == "/slow":
+            time.sleep(1)
         page = Site.pages.get(path, f"<title>{path}</title><p>At {path}")
         body = page.replace("OTHER", Site.other).encode(errors="replace")
         self.send_response(200)
@@ -974,6 +1038,7 @@ def check_ways_part(
     hand_over(browser, prompt=True)
     check_ways(env, sites[0])
     check_turns(env, browser, sites[0])
+    check_app(env, sites[0])
 
 
 def check_allow_part(
@@ -1113,7 +1178,38 @@ def check_turns(env: dict, browser: Browser, here: str) -> None:
     browser.answer_panel("allow")
     page(env, "wait", "--answer")
     page(env, "click", ref_of(text, "Step two"))
+    page(env, "go", f"{here}/turns")
+    said = page(env, "go", f"{here}/turns#/out", status=HELD)
+    assert "/bank" in said, said
+    page(env, "cancel")
     print("ok: the agent and the user can use a page in turns")
+
+
+def check_app(env: dict, here: str) -> None:
+    """Layouts and widgets that many sites have."""
+    page(env, "go", f"{here}/app")
+    text = page(env, "read", "--controls")
+    said = page(env, "scroll", "bottom")
+    assert "at 100%" in said and "nothing" not in said, said
+    page(env, "click", ref_of(text, "Up here"))
+    assert '"Hit"' in page(env, "read")
+    page(env, "type", ref_of(text, "Filter names"), "Bil")
+    assert "keyed" in page(env, "read")
+    page(env, "click", ref_of(text, '"17"'))
+    assert "day" in page(env, "read")
+    said = page(env, "type", ref_of(text, '"Day"'), "01/05/2027", status=1)
+    assert "takes a date as 2027-01-31" in said, said
+    text = page(env, "read", "--controls")
+    said = page(env, "click", ref_of(text, "Slow button"))
+    assert "has changed yet" in said, said
+    page(env, "wait")
+    assert "late" in page(env, "read")
+    said = page(env, "click", ref_of(text, "Slow link"))
+    assert "nothing" not in said, said
+    page(env, "go", f"{here}/app")
+    title = ref_of(page(env, "read"), "Remove the old parser")
+    page(env, "click", title)
+    print("ok: common layouts and widgets work")
 
 
 def check_mine(env: dict, browser: Browser, here: str) -> None:

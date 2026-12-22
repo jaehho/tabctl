@@ -37,13 +37,22 @@ let lastQuestionId = 0;
 
 // The tab that a tabctl command brought to the front last: {tabId, at}.
 let shown = null;
+let commandsRunning = 0;
 let lastCommandAt = 0;
 const SHOWN_MS = 2000;
 
-// background.js calls this for each command that may show another tab.
+// background.js calls this for each command that may show another tab, and
+// what it returns when the command is over: many at once wait their turn.
 function noteCommand() {
-  lastCommandAt = Date.now();
+  commandsRunning += 1;
+  return () => {
+    commandsRunning -= 1;
+    lastCommandAt = Date.now();
+  };
 }
+
+const isShowing = () =>
+  commandsRunning > 0 || Date.now() - lastCommandAt < SHOWN_MS;
 
 function noteShown(tabId) {
   shown = { tabId, at: Date.now() };
@@ -51,7 +60,7 @@ function noteShown(tabId) {
 
 // A tab that was active in its window already comes forward with that.
 browser.windows.onFocusChanged.addListener(async (windowId) => {
-  if (windowId !== -1 && Date.now() - lastCommandAt < SHOWN_MS) {
+  if (windowId !== -1 && isShowing()) {
     const [tab] = await browser.tabs.query({ active: true, windowId });
     if (tab) {
       noteShown(tab.id);
@@ -62,8 +71,7 @@ browser.windows.onFocusChanged.addListener(async (windowId) => {
 let handedClosedAt = 0;
 
 browser.tabs.onActivated.addListener(({ tabId }) => {
-  const now = Date.now();
-  if (now - lastCommandAt < SHOWN_MS || now - handedClosedAt < SHOWN_MS) {
+  if (isShowing() || Date.now() - handedClosedAt < SHOWN_MS) {
     noteShown(tabId);
   }
 });
@@ -603,11 +611,18 @@ async function callPage(tabId, entry, name, args) {
   }
   const target = { tabId };
   const run = async () => {
-    await browser.scripting.executeScript({
-      target,
-      files: ["page.js"],
-      injectImmediately: true,
-    });
+    await browser.scripting
+      .executeScript({ target, files: ["page.js"], injectImmediately: true })
+      .catch((error) => {
+        // The access to its site was checked above.
+        const isClosed = /Missing host permission/.test(error.message);
+        throw isClosed
+          ? new Error(
+              "Firefox lets no extension into this kind of page (a PDF, " +
+                "JSON or an error page)",
+            )
+          : error;
+      });
     // A page that is unloaded meanwhile makes this fail.
     const [done] = await browser.scripting
       .executeScript({
@@ -685,9 +700,7 @@ async function readPage({ tabId: asked, controls = false }) {
   if (page === null) {
     throw new Error("the page changed while it was read: read it again");
   }
-  if (!controls) {
-    entry.seen = page.fingerprint;
-  }
+  entry.seen = page.fingerprint;
   const { lines } = page;
   return { ...(await stateOf(tabId, entry)), lines };
 }
@@ -826,6 +839,11 @@ async function goTo({ tabId: asked, url }) {
     .catch(() => []);
   if (isUserAtWork) {
     throw new Error("the user is at work in this page: try again shortly");
+  }
+  // The page stays, so what its script then does is watched as an act's is.
+  const at = (await browser.tabs.get(tabId)).url;
+  if (url.includes("#") && at.split("#")[0] === new URL(url).href.split("#")[0]) {
+    return actOnPage({ tabId, kind: "go", url: new URL(url).href });
   }
   entry.note = null;
   await browser.tabs.update(tabId, { url });
