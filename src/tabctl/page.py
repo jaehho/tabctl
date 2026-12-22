@@ -8,15 +8,23 @@ only through clean_text and between the two lines of fence_text.
 
 import argparse
 import json
+import os
 import re
 import secrets
 import sys
 import time
 import unicodedata
 from collections.abc import Callable
+from datetime import datetime
 from fnmatch import fnmatchcase
 
 from tabctl.client import TabctlError
+from tabctl.pagelog import (
+    KEEP_DAYS,
+    find_log_dir,
+    parse_time,
+    read_entries,
+)
 
 REFUSED_STATUS = 3
 # How the extension's refusals begin (refuse, in extension/agents.js).
@@ -148,6 +156,20 @@ def add_page_parser(sub) -> None:
     login.add_argument(
         "--user", help="which one, when several are saved for the page"
     )
+
+    log = add(
+        "log",
+        f"print the record of these commands, kept for {KEEP_DAYS} days, "
+        "without asking Firefox",
+        tab=None,
+    )
+    log.add_argument(
+        "--since",
+        default="24h",
+        metavar="TIME",
+        help="90m, 2d, 14:30 or 2026-12-22T14:30 (default: %(default)s)",
+    )
+    log.add_argument("--until", metavar="TIME", help="written the same way")
 
 
 def run_page(args: argparse.Namespace, ask: Ask) -> int:
@@ -458,6 +480,36 @@ def wait_for_page(args: argparse.Namespace, ask: Ask) -> int:
     return report(args, state, describe_place(state))
 
 
+def describe_entry(entry: dict) -> str:
+    """A record's entry on one line. Its names of elements and its
+    addresses are the page's words."""
+    parts = [
+        entry["time"],
+        str(entry.get("session", entry.get("pid", "?")))[:8],
+        f"tab {entry['tab']}" if entry.get("tab") is not None else "",
+        str(entry.get("command")),
+        entry.get("element") or "",
+        json.dumps(entry["text"], ensure_ascii=False)
+        if entry.get("text")
+        else "",
+        f"on {entry['address']}" if entry.get("address") else "",
+        f"to {entry['to']}" if entry.get("to") else "",
+        f"-> {entry.get('result')}",
+        entry.get("said") or "",
+    ]
+    return clean_text("  ".join(part for part in parts if part))
+
+
+def print_log(args: argparse.Namespace, _ask: Ask) -> int:
+    now = datetime.now().astimezone()
+    until = now if args.until is None else parse_time(args.until, now)
+    since = parse_time(args.since, now)
+    for entry in read_entries(find_log_dir(os.environ), since, until):
+        # Without --json for people, with it as it is on disk.
+        print(json.dumps(entry) if args.json else describe_entry(entry))
+    return 0
+
+
 COMMANDS: dict[str, Callable[[argparse.Namespace, Ask], int]] = {
     "ls": list_pages,
     "read": read_page,
@@ -473,4 +525,5 @@ COMMANDS: dict[str, Callable[[argparse.Namespace, Ask], int]] = {
     "go": go_to,
     "wait": wait_for_page,
     "login": log_in,
+    "log": print_log,
 }

@@ -26,12 +26,17 @@ h2 {
   margin: 1.2em 0 0;
   font-size: 1em;
 }
-ul {
-  max-height: 14em;
+section > ul {
+  max-height: 18em;
   margin: 0;
   padding: 0;
   overflow-y: auto;
+}
+ul {
   list-style: none;
+}
+details ul {
+  padding-inline-start: 1em;
 }
 li {
   margin-top: 0.6em;

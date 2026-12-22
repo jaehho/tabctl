@@ -24,7 +24,7 @@ const LEAVE_GRACE_MS = 1000;
 const SWITCH_MS = 60000;
 // How long the button shows that an agent has just acted.
 const ACTING_MS = 1500;
-const LOG_LENGTH = 100;
+const LOG_LENGTH = 1000;
 const REFUSED_LENGTH = 100;
 
 let isOn = false;
@@ -43,7 +43,7 @@ let switchedAt = 0;
 //     the tab goes next may be the agent's doing }
 const worked = new Map();
 
-// What agents did, oldest first: {at, tabId, title, site, what}.
+// What agents did, oldest first, as `recorded` writes it down.
 const log = [];
 // What was refused, by site: {site, what, at, times}.
 const refused = new Map();
@@ -133,7 +133,7 @@ function showState() {
       title: !isOn
         ? "Agents are switched off"
         : isActing && last
-          ? `An agent is at work in "${last.title}"`
+          ? `An agent is at work on ${last.site}`
           : "Agents may work in all tabs: click to see what they did or to " +
             "switch them off",
     }),
@@ -142,17 +142,73 @@ function showState() {
   }
 }
 
-function noteActing({ id, ...tab }, what) {
-  const { url, title } = tellTab(tab);
-  const before = log.at(-1);
-  // Reading a page again and again is one entry.
-  if (before?.what !== what || before.tabId !== id || before.url !== url) {
-    log.push({ at: Date.now(), tabId: id, title, url, site: siteOf(url), what });
-    log.splice(0, log.length - LOG_LENGTH);
-  }
+function showActing() {
   actingUntil = Date.now() + ACTING_MS;
   showState();
   setTimeout(showState, ACTING_MS + 100);
+}
+
+// How much of what was typed, and of a message or an address, is written
+// down.
+const TYPED_LIMIT = 40;
+const SAID_LIMIT = 300;
+
+const shorten = (text, limit) =>
+  text.length > limit ? `${text.slice(0, limit)}…` : text;
+
+// Runs the handler of a `tabctl page` command and answers {result or error,
+// log}. The log is what the host writes to disk (src/tabctl/pagelog.py); the
+// panel shows the same record, with the text around an element, which is the
+// page's and stays off the disk. A handler adds to `record` what only it
+// knows: {address, to, element, around, effect, text, said}.
+async function recorded(command, handler, args) {
+  const record = { at: Date.now(), command, tabId: args.tabId ?? null };
+  let answer;
+  try {
+    answer = { result: await handler(args, record) };
+    record.result = "done";
+  } catch (error) {
+    const message = String(error.message ?? error);
+    answer = { error: message };
+    record.result = message.startsWith("refused:") ? "refused" : "failed";
+    record.said = message;
+    record.element ??= error.element;
+  }
+  const { address = "", to, element, around = "", effect, text, said } = record;
+  const clean = (words) =>
+    words && shorten(withoutSecrets(String(words), null), SAID_LIMIT);
+  if (isOn && !["check", "list"].includes(command)) {
+    log.push({
+      ...record,
+      text: null,
+      address: clean(address),
+      to: clean(to),
+      site: siteOf(address || to || ""),
+      element: clean(element),
+      around: clean(around),
+      said: clean(said),
+    });
+    log.splice(0, log.length - LOG_LENGTH);
+    showActing();
+  }
+  const written = {
+    command,
+    tab: record.tabId,
+    address: clean(address),
+    to: clean(to),
+    element: clean(element),
+    effect,
+    // Cut only once a password in it is out, or half of one could stay.
+    text: text && shorten(withoutSecrets(text, null), TYPED_LIMIT),
+    result: record.result,
+    said: clean(said),
+  };
+  return {
+    ...answer,
+    log: Object.fromEntries(
+      Object.entries(written).filter(([, value]) => value || value === 0),
+    ),
+  };
 }
 
 // Pages cannot send messages here, but the extension's own script in a
@@ -380,7 +436,7 @@ function isPlainHost(href) {
 // Throws when going to href would send something to a site that the user
 // has not used. `by` is "agent" for an address that the agent gives, else
 // "link" or "form".
-async function judgeWay(tab, href, by) {
+async function judgeWay(href, by) {
   if (await isFamiliar(href)) {
     return;
   }
@@ -392,11 +448,12 @@ async function judgeWay(tab, href, by) {
     form: false,
   }[by];
   if (!isFree) {
-    refuse(tab, href, by === "form" ? `send a form to ${href}` : `go to ${href}`);
+    refuse(href, by === "form" ? `send a form to ${href}` : `go to ${href}`);
   }
 }
 
-function refuse(tab, url, what) {
+// `short` is what for the agent and the record, where it is too long for them.
+function refuse(url, what, short = what) {
   const site = siteOf(url);
   const times = (refused.get(site)?.times ?? 0) + 1;
   refused.delete(site);
@@ -404,12 +461,9 @@ function refuse(tab, url, what) {
   if (refused.size > REFUSED_LENGTH) {
     refused.delete(refused.keys().next().value);
   }
-  if (tab) {
-    noteActing(tab, `refused: ${what}`);
-  }
   throw new Error(
     `refused: ${site} is not a site the user has used, so tabctl does not ` +
-      `${what}. Opening a link to it and reading there are possible. Do not ` +
+      `${shorten(short, SAID_LIMIT)}. Opening a link to it and reading there are possible. Do not ` +
       "try to send it anything another way: go on without it, and tell the " +
       "user at the end that the panel of tabctl's button lists it, with a " +
       "button that allows the site",
@@ -462,7 +516,7 @@ function entryOf(tabId) {
 
 // The tab, what is known of it, and the origin of its page, which every
 // later call into that page checks again.
-async function enterTab(tabId) {
+async function enterTab(tabId, record) {
   requireOn();
   if (!Number.isInteger(tabId)) {
     throw new Error("name a tab with --tab ID: `tabctl page ls` lists them");
@@ -471,6 +525,7 @@ async function enterTab(tabId) {
   if (!tab) {
     throw new Error(`no tab ${tabId}: \`tabctl page ls\` lists them`);
   }
+  record.address = tab.url;
   const entry = entryOf(tabId);
   if (entry.hasActed) {
     await noteVisit(tab.url);
@@ -535,7 +590,8 @@ async function callPage({ tab, entry, origin }, name, args = {}, document = null
   const done = await unlessLeft(tab.id, withTimeout(run(), name));
   const result = withoutSecrets(done?.result ?? null, tab.url);
   if (result?.error) {
-    throw new Error(result.error);
+    const { error, element } = result;
+    throw Object.assign(new Error(error), { element });
   }
   if (result?.nextRef) {
     entry.nextRef = Math.max(entry.nextRef, result.nextRef);
@@ -599,13 +655,13 @@ function numberOf(entry, { url, whole }) {
   return entry.shown;
 }
 
-async function readPage({ tabId, controls = false }) {
-  const opened = await enterTab(tabId);
+async function readPage({ tabId, controls = false }, record) {
+  const opened = await enterTab(tabId, record);
   const { result: page } = await callPage(opened, "read", { controls });
   if (page === null) {
     throw new Error("the page changed while it was read: read it again");
   }
-  const { tab, entry, origin } = opened;
+  const { entry, origin } = opened;
   entry.seen = numberOf(entry, page);
   for (const { url } of page.lines) {
     const href = url && URL.parse(url, origin)?.href;
@@ -620,7 +676,6 @@ async function readPage({ tabId, controls = false }) {
     }
     offered.delete(href);
   }
-  noteActing(tab, "read the page");
   return { ...(await stateOf(tabId)), lines: page.lines };
 }
 
@@ -634,8 +689,8 @@ function hasText({ whole }, text) {
 // Whether the page differs from the one last read, whether it still shows
 // what it did at the last call, and whether it holds `text`: what `tabctl
 // page wait` asks for again and again.
-async function checkPage({ tabId, text = null }) {
-  const opened = await enterTab(tabId);
+async function checkPage({ tabId, text = null }, record) {
+  const opened = await enterTab(tabId, record);
   const { entry } = opened;
   const state = await stateOf(tabId);
   if (!state.access) {
@@ -678,19 +733,50 @@ async function alone({ entry }, task) {
 // How often a page may change where a click leads while it is judged.
 const JUDGE_TURNS = 3;
 
-async function actOnPage({ tabId, ...request }) {
-  const opened = await enterTab(tabId);
+// Throws, on a site that the user has not used, when an action would send
+// something there.
+async function judgeAct({ tab, ...opened }, request, record) {
+  const { kind, key, ref = "", text = "", option = "" } = request;
+  const isSending =
+    ["type", "select"].includes(kind) || (kind === "press" && key === "Enter");
+  if (
+    !isSending ||
+    webOriginOf(tab.url) === null ||
+    (await isFamiliar(tab.url))
+  ) {
+    return;
+  }
+  const page = { tab, ...opened };
+  const { result } = ref ? await callPage(page, "look", { ref }) : {};
+  record.element = result?.element;
+  if (result?.isSecret) {
+    throw new Error(
+      `${result.element} takes a password, card or code, which agents do not type`,
+    );
+  }
+  if (kind === "type") {
+    record.text = String(text);
+  }
+  const sayWith = (words) =>
+    ({
+      type: `type "${words(text)}" there`,
+      select: `choose "${words(option)}" there`,
+      press: "press Enter there",
+    })[kind];
+  refuse(
+    tab.url,
+    sayWith(String),
+    sayWith((words) => shorten(String(words), TYPED_LIMIT)),
+  );
+}
+
+async function actOnPage({ tabId, ...request }, record) {
+  const opened = await enterTab(tabId, record);
   return alone(opened, async () => {
     const { tab, entry } = opened;
-    const { kind, key = "", ref = "", text = "", option = "" } = request;
-    const sends = {
-      type: `type "${text}"`,
-      select: `choose "${option}"`,
-      press: key === "Enter" && "press Enter",
-    }[kind];
-    if (sends && webOriginOf(tab.url) && !(await isFamiliar(tab.url))) {
-      refuse(tab, tab.url, `${sends} there`);
-    }
+    const { kind, key = "", ref = "", text = "" } = request;
+    record.command = String(kind);
+    await judgeAct(opened, request, record);
     if (kind === "type") {
       noteWritten(text);
     }
@@ -705,7 +791,8 @@ async function actOnPage({ tabId, ...request }) {
         break;
       }
       const { to, by } = result.leaves;
-      await judgeWay(tab, to, by);
+      Object.assign(record, { to, element: result.element });
+      await judgeWay(to, by);
       cleared = to;
     }
     if (result?.leaves) {
@@ -713,11 +800,18 @@ async function actOnPage({ tabId, ...request }) {
     }
     // Only a page that was unloaded gives no result, so the act was done.
     const done = `did: ${kind} ${key || ref}, and the tab left the page`;
-    const { opens, logged, holds, ...told } = result ?? { done, changed: true };
+    const { opens, holds, element, around, effect, to, ...told } = result ?? {
+      effect: "press",
+      done,
+      changed: true,
+    };
+    Object.assign(record, { element, around, effect, to, said: told.done });
+    if (kind === "type") {
+      record.text = String(text);
+    }
     if (holds) {
       noteWritten(holds, { isTyped: false });
     }
-    noteActing(tab, logged ?? told.done);
     if (opens) {
       return { ...told, changed: true, ...(await openInTab(opens, tab)) };
     }
@@ -738,23 +832,24 @@ async function openInTab(url, opener = null) {
   return { ...(await stateOf(tab.id)), opened: true, from: tab.url, asked: url };
 }
 
-async function goTo({ tabId = null, url }) {
+async function goTo({ tabId = null, url }, record) {
   requireOn();
   const href = URL.parse(url)?.href;
+  Object.assign(record, { to: href, effect: "open" });
   if (!href || webOriginOf(href) === null) {
     throw new Error(`not an http or https address: ${url}`);
   }
   if (tabId === null) {
-    await judgeWay(null, href, "agent");
+    await judgeWay(href, "agent");
     noteGiven(href);
-    const opened = await openInTab(href);
-    noteActing(await browser.tabs.get(opened.tabId), `opened ${href}`);
-    return opened;
+    const made = await openInTab(href);
+    record.tabId = made.tabId;
+    return made;
   }
-  const opened = await enterTab(tabId);
+  const opened = await enterTab(tabId, record);
   return alone(opened, async () => {
     const { tab, entry } = opened;
-    await judgeWay(tab, href, "agent");
+    await judgeWay(href, "agent");
     const [{ result: isUserAtWork } = {}] = await browser.scripting
       .executeScript({
         target: { tabId },
@@ -770,7 +865,6 @@ async function goTo({ tabId = null, url }) {
     entry.hasActed = true;
     requireOn();
     await browser.tabs.update(tabId, { url: href });
-    noteActing(tab, `went to ${href}`);
     return { ...(await stateOf(tabId)), from: tellTab(tab).url, asked: href };
   });
 }
@@ -854,6 +948,7 @@ const SECRET_MIN = 4;
 // told, a value to be told of the page at url, without what was filled in on
 // that site. What an agent has typed itself stays, or it could type guesses
 // and see which of them is taken out.
+// With null for url, whatever the site and whoever wrote it.
 function withoutSecrets(told, url) {
   if (filled.length === 0) {
     return told;
@@ -862,8 +957,9 @@ function withoutSecrets(told, url) {
   const forms = filled
     .filter(
       ({ site: its, text }) =>
-        its === site &&
-        !written.some((w) => w.isTyped && w.text.includes(decode(text))),
+        url === null ||
+        (its === site &&
+          !written.some((w) => w.isTyped && w.text.includes(decode(text)))),
     )
     .flatMap((secret) => secret.forms);
   const clean = (value) => {
@@ -880,10 +976,10 @@ function withoutSecrets(told, url) {
   return forms.length > 0 ? clean(told) : told;
 }
 
-async function logIn({ tabId, user = null }) {
-  const opened = await enterTab(tabId);
+async function logIn({ tabId, user = null }, record) {
+  const opened = await enterTab(tabId, record);
   return alone(opened, async () => {
-    const { tab, entry, origin } = opened;
+    const { entry, origin } = opened;
     if (!origin?.startsWith("https://")) {
       throw new Error("a login is filled in only on an https page");
     }
@@ -892,6 +988,7 @@ async function logIn({ tabId, user = null }) {
       throw new Error("the page has just changed: try again");
     }
     const { wants, to } = form;
+    record.to = to;
     // A form may leave everything to the page's own script.
     const isFine =
       to === null ||
@@ -919,7 +1016,7 @@ async function logIn({ tabId, user = null }) {
     const names = { user: "user name", password: "password", code: "code" };
     const what = wants.map((part) => names[part]).join(" and ");
     const done = `filled in the saved ${what} of ${fill.user} and sent the form, once`;
-    noteActing(tab, done);
+    Object.assign(record, { effect: "login", said: done });
     return {
       done,
       changed: result?.changed ?? true,

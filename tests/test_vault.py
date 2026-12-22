@@ -204,6 +204,7 @@ class HostVault(unittest.TestCase):
                 "PATH": path or f"{self.home}:{os.environ['PATH']}",
                 "XDG_RUNTIME_DIR": str(self.home),
                 "XDG_CONFIG_HOME": str(self.home),
+                "XDG_STATE_HOME": str(self.home),
                 "PYTHONPATH": str(SRC),
             },
             stdin=subprocess.PIPE,

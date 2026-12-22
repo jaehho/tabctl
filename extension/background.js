@@ -108,6 +108,13 @@ async function receive(port, message) {
   }
   const { id, cmd, args } = message;
   try {
+    if (Object.hasOwn(PAGE_HANDLERS, cmd)) {
+      const command = cmd.replace("page-", "");
+      // agents.js
+      const answer = await recorded(command, PAGE_HANDLERS[cmd], args ?? {});
+      port.postMessage({ id, ok: answer.error === undefined, ...answer });
+      return;
+    }
     const handler = Object.hasOwn(HANDLERS, cmd) ? HANDLERS[cmd] : null;
     if (!handler) {
       throw new Error(`unknown command: ${cmd}`);
@@ -128,7 +135,6 @@ const HANDLERS = {
   close: ({ tabIds }) => browser.tabs.remove(tabIds).then(() => null),
   "edit-group": ({ groupId, ...properties }) =>
     browser.tabGroups.update(groupId, defined(properties)).then(describeGroup),
-  ...PAGE_HANDLERS, // agents.js
 };
 
 // How long a oneAtATime call may hold up the next one: under the host's

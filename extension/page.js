@@ -1076,7 +1076,10 @@ globalThis.tabctlPage ??= (() => {
     const done =
       `clicked ${describe(element)}` +
       (inner ? `, on its ${describe(pressed)}` : "");
-    const logged = done + around(pressed ?? element);
+    const noted = {
+      element: describe(pressed ?? element),
+      around: around(pressed ?? element),
+    };
     const submitter = reached.find(isSubmitter);
     const away = link
       ? leaving(address, "link", cleared)
@@ -1091,7 +1094,7 @@ globalThis.tabctlPage ??= (() => {
       /^https?:/.test(address) &&
       !staysInTab(link, link.getAttribute("target"))
     ) {
-      return { opens: address, done, logged };
+      return { ...noted, effect: "follow", to: address, opens: address, done };
     }
     if (submitter) {
       const missing = missingIn(submitter);
@@ -1101,11 +1104,24 @@ globalThis.tabctlPage ??= (() => {
       keepInTab(submitter.form, submitter);
     }
     const role = roleOf(element);
+    const effect = submitter ? "submit" : leadsAway(link, address) ? "follow" : "press";
+    const to = submitter ? goalOf(submitter.form, submitter) : address;
     const changed = await watching(element, () => press(point));
     const now = ["checkbox", "radio", "switch"].includes(role)
       ? `, now ${statesOf(element, role)[0]}`
       : "";
-    return { done: done + now, logged, changed };
+    return { ...noted, effect, to, done: done + now, changed };
+  }
+
+  // Whether a link only opens another page, as far as its markup tells.
+  function leadsAway(link, address) {
+    const withoutHash = (url) => url.split("#")[0];
+    return (
+      link &&
+      /^https?:/.test(address) &&
+      withoutHash(address) !== withoutHash(document.URL) &&
+      !link.matches("[onclick], [data-method], [role=button]")
+    );
   }
 
   // The browser does not submit a form with such a field.
@@ -1232,7 +1248,7 @@ globalThis.tabctlPage ??= (() => {
     const holds = rich ? element.innerText : element.value;
     const reads =
       rich || holds === wanted ? null : cut(plain(holds), NAME_LIMIT);
-    return { done, reads, holds, changed: true };
+    return { effect: "type", done, reads, holds, changed: true };
   }
 
   async function select(element, { option }) {
@@ -1251,7 +1267,7 @@ globalThis.tabctlPage ??= (() => {
       (o) => squash(o.label).toLowerCase() === wanted || o.value === option,
     );
     if (!choice || choice.disabled || isDisabled(element)) {
-      return { error: `${describe(element)} has no choice "${option}"` };
+      return { error: `${describe(element)} has no choice "${cut(plain(option), SAID_LIMIT)}"` };
     }
     const label = `"${cut(plain(squash(choice.label)), SAID_LIMIT)}"`;
     await watching(element, () => {
@@ -1265,6 +1281,7 @@ globalThis.tabctlPage ??= (() => {
       element.dispatchEvent(new Event("change", { bubbles: true }));
     });
     return {
+      effect: "choose",
       done: `chose ${label} in ${describe(element)}`,
       changed: true,
     };
@@ -1372,8 +1389,11 @@ globalThis.tabctlPage ??= (() => {
       }
     }
     const done = `pressed ${key} in ${describe(element)}`;
+    const form = key === "Enter" && element.localName === "input" && element.form;
+    const effect = form ? "submit" : key === "Enter" ? "press" : "key";
+    const to = form ? goalOf(form, defaultButton(form)) : null;
     const changed = await watching(element, () => pressOn(element, key));
-    return { done, changed };
+    return { effect, to, done, changed };
   }
 
   function pressOn(element, key) {
@@ -1606,6 +1626,14 @@ globalThis.tabctlPage ??= (() => {
     return { sent: true, changed };
   }
 
+  // What an element is, and whether what is typed there is secret.
+  function look({ ref }) {
+    const element = resolve(ref);
+    return element
+      ? { element: describe(element), isSecret: isSecret(element) }
+      : { error: `no element ${ref} on the page now: read the page again` };
+  }
+
   const ACTIONS = {
     click,
     type,
@@ -1637,9 +1665,11 @@ globalThis.tabctlPage ??= (() => {
         error: `no element ${ref} on the page now: read the page again`,
       };
     }
+    // Before the action, which may change or remove it.
+    const named = element && describe(element);
     acting = true;
     try {
-      return await action(element, request);
+      return { element: named, ...(await action(element, request)) };
     } finally {
       acting = false;
     }
@@ -1664,6 +1694,7 @@ globalThis.tabctlPage ??= (() => {
 
   return {
     read: numbered(read),
+    look: numbered(look),
     act: numbered(act),
     seekLogin: numbered(seekLogin),
     fillLogin: numbered(fillLogin),

@@ -12,7 +12,9 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 from tabctl.client import TabctlError, find_socket, send_request
 from tabctl.host import LENGTH, encode_native
@@ -53,6 +55,7 @@ class Host(unittest.TestCase):
             **os.environ,
             "XDG_RUNTIME_DIR": self.runtime.name,
             "XDG_CONFIG_HOME": str(self.rules.parent.parent),
+            "XDG_STATE_HOME": self.runtime.name,
             "PYTHONPATH": str(SRC),
         }
         self.sock = find_socket(self.env)
@@ -95,6 +98,37 @@ class Host(unittest.TestCase):
         host.stdin.flush()
         cli.join(5)
         self.assertEqual(results, [[42]])
+
+    def answer_page(self, host, command: str, reply: dict) -> dict:
+        """What the CLI gets when the extension answers with reply."""
+        with (
+            ThreadPoolExecutor() as pool,
+            mock.patch.dict(os.environ, CLAUDE_CODE_SESSION_ID="s1"),
+        ):
+            asked = pool.submit(send_request, self.sock, command, {"tabId": 3})
+            request = read_frame(host.stdout)
+            self.assertEqual(request.keys(), {"id", "cmd", "args"})
+            send_frame(host, {"id": request["id"], "ok": True, **reply})
+            return asked.result()
+
+    def test_writes_page_commands_down_and_keeps_that_to_itself(self):
+        host = self.start_host()
+        read_frame(host.stdout)
+        said = {"command": "click", "tab": 3, "element": 'button "Send"'}
+        for command in ("page-act", "page-check", "page-check", "list"):
+            reply = {"result": {"done": 1}, "log": said}
+            got = self.answer_page(host, command, reply)
+            self.assertEqual(got, {"done": 1})
+        folder = Path(self.runtime.name) / "tabctl" / "page-log"
+        (path,) = folder.iterdir()
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        # One entry: this one process went on to wait.
+        (line,) = path.read_text().splitlines()
+        entry = json.loads(line)
+        self.assertEqual(entry["session"], "s1")
+        self.assertEqual(entry["pid"], os.getpid())
+        self.assertEqual(entry["element"], 'button "Send"')
 
     def test_an_error_from_the_extension_reaches_the_cli(self):
         host = self.start_host()

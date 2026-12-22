@@ -16,19 +16,23 @@ passes through the socket.
 import asyncio
 import itertools
 import json
+import os
 import signal
 import socket
 import struct
 import sys
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 from tabctl import __version__
 from tabctl.model import parse_listing
+from tabctl.pagelog import describe_caller, find_log_dir, write_entry
 from tabctl.rules import plan_tab_steps, read_rules, step_request
 from tabctl.vault import Vault, close_memory
 
 LENGTH = struct.Struct("=I")
+PEER = struct.Struct("=iII")  # process, user and group (unix(7))
 REPLY_TIMEOUT_S = 4.0
 
 
@@ -81,13 +85,61 @@ class Relay:
             reply.set_result(message)
 
 
-async def answer_request(relay: Relay, line: bytes, *, timeout: float):
+class PageLog:
+    """Writes down each `tabctl page` command (pagelog.py)."""
+
+    # How many processes it remembers, to know a command that goes on.
+    PIDS_LENGTH = 1000
+
+    def __init__(self, folder: Path, instance: str | None):
+        self._folder = folder
+        self._instance = {"firefox": instance} if instance else {}
+        self._pids: dict[int, None] = {}
+
+    def note(self, command: str, said: dict | None, caller: dict) -> None:
+        """Write what the extension says of a command, or without a word
+        from it that there was none. A page that is looked at again and
+        again by one waiting process is written down once."""
+        pid = caller["pid"]
+        goes_on = command == "page-check" and pid in self._pids
+        self._pids.pop(pid, None)
+        self._pids[pid] = None
+        if len(self._pids) > self.PIDS_LENGTH:
+            del self._pids[next(iter(self._pids))]
+        if goes_on:
+            return
+        unsaid = {
+            "command": command.removeprefix("page-"),
+            "result": "failed",
+            "said": "Firefox did not answer",
+        }
+        entry = {**(said or unsaid), **caller, **self._instance}
+        try:
+            write_entry(self._folder, entry, datetime.now().astimezone())
+        except OSError as error:
+            sys.stderr.write(f"tabctl native-host: page log: {error}\n")
+
+
+def find_peer(writer: asyncio.StreamWriter) -> int:
+    """The process at the other end of a connection to the socket."""
+    peer = writer.get_extra_info("socket").getsockopt(
+        socket.SOL_SOCKET, socket.SO_PEERCRED, PEER.size
+    )
+    pid, _, _ = PEER.unpack(peer)
+    return pid
+
+
+async def answer_request(
+    relay: Relay, line: bytes, *, timeout: float, log: PageLog, pid: int
+):
     """The reply to one request line from the CLI."""
     try:
         request = json.loads(line)
         command, args = request["cmd"], request.get("args", {})
     except (ValueError, KeyError, TypeError) as error:
         return {"ok": False, "error": f"bad request: {error!r}"}
+    is_page = isinstance(command, str) and command.startswith("page-")
+    reply: dict = {}
     try:
         reply = await relay.ask(command, args, timeout=timeout)
     except TimeoutError:
@@ -97,6 +149,10 @@ async def answer_request(relay: Relay, line: bytes, *, timeout: float):
         }
     except OSError as error:
         return {"ok": False, "error": f"cannot reach Firefox: {error}"}
+    finally:
+        if is_page:
+            caller = describe_caller(request.get("caller"), pid)
+            log.note(command, reply.get("log"), caller)
     return {k: reply[k] for k in ("ok", "result", "error") if k in reply}
 
 
@@ -192,11 +248,14 @@ async def run_host(
     relay = Relay(send)
     moved: asyncio.Queue[int] = asyncio.Queue()
     vault = Vault(send)
+    log = PageLog(find_log_dir(os.environ), os.environ.get("TABCTL_INSTANCE"))
 
     async def serve(reader, writer):
         try:
             line = await reader.readline()
-            reply = await answer_request(relay, line, timeout=timeout)
+            reply = await answer_request(
+                relay, line, timeout=timeout, log=log, pid=find_peer(writer)
+            )
             writer.write(json.dumps(reply).encode() + b"\n")
             await writer.drain()
         finally:

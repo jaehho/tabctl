@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 REQUEST_TIMEOUT_S = 6.0
+SESSION_VARIABLE = "CLAUDE_CODE_SESSION_ID"
 INSTANCE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 
@@ -40,6 +41,16 @@ def find_socket(
     return Path(runtime) / "tabctl" / f"{name}.sock"
 
 
+def tell_caller(environ: Mapping[str, str]) -> dict:
+    """For the record of what agents did (pagelog.py): the session this
+    command runs in, where its harness names one, and the folder."""
+    try:
+        folder = str(Path.cwd())
+    except FileNotFoundError:
+        folder = ""
+    return {"session": environ.get(SESSION_VARIABLE, ""), "folder": folder}
+
+
 def send_request(
     path: Path,
     command: str,
@@ -48,7 +59,10 @@ def send_request(
     timeout: float = REQUEST_TIMEOUT_S,
 ):
     """Send one request through the host and return Firefox's result."""
-    line = json.dumps({"cmd": command, "args": args}).encode() + b"\n"
+    request = {"cmd": command, "args": args}
+    if command.startswith("page-"):
+        request["caller"] = tell_caller(os.environ)
+    line = json.dumps(request).encode() + b"\n"
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(timeout)
