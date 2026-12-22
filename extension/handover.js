@@ -392,7 +392,10 @@ function showState(tabId) {
   const question = entry?.question;
   const text = question ? "?" : entry?.note ? "!" : entry ? "on" : null;
   const title = question
-    ? "An agent asks something about this tab"
+    ? question.kind === "arrived"
+      ? `This tab has gone to ${question.origin}, where you have not let ` +
+        "agents in. Click to let them in or to take the tab back"
+      : "An agent asks something about this tab"
     : entry?.note
       ? `After an agent's action ${entry.note}. Click to take this tab back`
       : entry

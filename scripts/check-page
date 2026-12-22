@@ -929,6 +929,12 @@ class Browser:
             "'#tabctl_jaeho_dev-BAP')?.getAttribute('badge') ?? ''"
         )
 
+    def tooltip(self) -> str:
+        return self.run(
+            "return document.querySelector('#tabctl_jaeho_dev-BAP')"
+            "?.getAttribute('tooltiptext') ?? ''"
+        )
+
     def marks(self) -> list[int]:
         """How many tabs each group that marks a hand-over holds."""
         return self.run(
@@ -1136,9 +1142,14 @@ def check_shown(env: dict, browser: Browser, here: str) -> None:
     print("ok: what is allowed is just what was shown, and gets done")
 
     # The user goes to another site and comes back to this one.
-    for url in (Site.other + "/second", f"{here}/later"):
-        browser.go_to(url)
-        wait_for(url, lambda u=url: u in page(env, "ls"), 5)
+    browser.go_to(f"{Site.other}/second")
+    wait_for("the question", lambda: browser.badge() == "?", 5)
+    assert f"gone to {Site.other}, where" in browser.tooltip()
+    for refused in (("read",), ("scroll", "down")):
+        said = base.run_tabctl(env, "page", *refused)
+        assert said.returncode == 1 and "not allowed" in said.stderr, said
+    browser.go_to(f"{here}/later")
+    wait_for("the page", lambda: "/later" in page(env, "ls"), 5)
     text = page(env, "read")
     said = page(env, "click", ref_of(text, "Back to results"))
     assert "another site by itself, which was stopped" in said, said
