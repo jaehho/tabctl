@@ -432,7 +432,8 @@ globalThis.tabctlPage ??= (() => {
     return (
       passwords.has(element) ||
       SECRET_AUTOCOMPLETE.test(element.getAttribute("autocomplete") ?? "") ||
-      (["input", "select"].includes(element.localName) &&
+      ((["input", "select", "textarea"].includes(element.localName) ||
+        isEditingHost(element)) &&
         !isPressed(element) &&
         [element.name, element.id, element.placeholder, nameOf(element)].some(
           (name) => SECRET_NAME.test(inWords(name ?? "")),
@@ -687,7 +688,7 @@ globalThis.tabctlPage ??= (() => {
       (element.localName === "input" &&
         !["checkbox", "radio"].includes(element.type) &&
         !isPressed(element));
-    if (holds && isSecret(element)) {
+    if ((holds || isEditingHost(element)) && isSecret(element)) {
       line.states.push("secret: its content is not shown");
       return;
     }
@@ -765,10 +766,19 @@ globalThis.tabctlPage ??= (() => {
     "보내기|전송|게시|올리기|공유|초대|구매|주문|결제|구독|송금|예약|확정|승인|" +
     "삭제|제거|탈퇴";
   const SHORT_NAME = 40;
-  const anyOf = (...patterns) => (name) => patterns.some((p) => p.test(name));
+  // Without what nobody sees, such as a soft hyphen inside a word.
+  const asRead = (name) => name.normalize("NFC").replace(/\p{Cf}/gu, "");
+  const anyOf =
+    (...patterns) =>
+    (name) =>
+      patterns.some((p) => p.test(asRead(name)));
   // How a name has to say it, by what bears the name.
   const PLACES =
     /(history|details?|status|list|page|settings|overview|orders|guide|faq|info|policy)$/i;
+  // What a link that sends or buys says it does it with.
+  const THINGS =
+    "(it|(your |my |the |an? )?(order|message|payment|reply|e?mail|purchase|" +
+    "booking|reservation|request|comment|review|bid))";
   const SAYS = {
     // A button: anywhere in its name.
     button: anyOf(word(`${DELETES}|${SENDS}`), new RegExp(KOREAN, "u")),
@@ -777,6 +787,9 @@ globalThis.tabctlPage ??= (() => {
     // A link: "Order" may well order, "Order history" is a place to go,
     // and "Remove the old parser from the docs" is a title.
     link: anyOf(
+      new RegExp(`^(yes,? )?(${SENDS}|place)( ${THINGS})?( now)?$`, "iu"),
+      new RegExp(`^(${SENDS}) [€$£₩]? ?\\d`, "iu"),
+      new RegExp(`^(unsubscribe|(${DELETES}) (this|these|your|my|it|all)\\b)`, "iu"),
       new RegExp(`^(${DELETES})(?![\\p{L}\\p{N}])(\\s+\\S+){0,2}$`, "iu"),
       new RegExp(`^(${SENDS})( now)?$`, "iu"),
       new RegExp(`^(${KOREAN})(하기)?$`, "u"),
@@ -828,7 +841,9 @@ globalThis.tabctlPage ??= (() => {
   // Whether a link only leads somewhere. One to the page it is on is a
   // button in all but name; "#/orders" is how some sites name a page.
   function isPlainLink(element) {
+    const here = element.ownerDocument.URL.split("#")[0];
     return (
+      addressOf(element) !== `${here}#` &&
       element.matches(":any-link") &&
       roleOf(element) !== "button" &&
       /^https?:/.test(addressOf(element)) &&
@@ -877,17 +892,29 @@ globalThis.tabctlPage ??= (() => {
       apart,
       ...labels,
     ];
+    // A cart's "×" is labelled "Remove Beanie with Logo from cart". A title
+    // like that is what the link shows.
+    const deletes = new RegExp(`^(${DELETES})(?![\\p{L}\\p{N}])`, "iu");
+    const isTitle = element.closest("h1, h2, h3, h4, h5, h6, [role=heading]");
+    if (
+      isPlainLink(element) &&
+      !isTitle &&
+      names.some((n) => deletes.test(asRead(n)) && !contentName(element).includes(n))
+    ) {
+      return true;
+    }
     return names.filter(Boolean).some((name) => {
       // It leads nowhere: its script does what it is named for.
       const scripted =
         isPlainLink(element) &&
-        /return false|preventDefault/.test(element.getAttribute("onclick"));
+        !isTitle &&
+        element.hasAttribute("onclick");
       if (scripted) {
         return SAYS.scripted(name);
       }
       if (
         isPlainLink(element) || (!control && !pressed.includes(element))) {
-        return SAYS.link(name);
+        return isTitle ? SAYS.entry(name) : SAYS.link(name);
       }
       if (["option", "switch", "treeitem"].includes(role)) {
         return SAYS.entry(name);
@@ -906,51 +933,72 @@ globalThis.tabctlPage ??= (() => {
     );
   }
 
+  // Whether submitting a form only looks something up. Its script may send
+  // it in any way, whatever its markup says of GET, so every part of it has
+  // to fit: the button that is pressed, the text fields and the rest.
   function isSearch(form, submitter) {
-    const fields = [...form.elements];
+    const fields = [...form.elements].filter(
+      (f) => !["hidden", "submit", "button", "image", "reset"].includes(f.type),
+    );
+    const given = (name) =>
+      submitter?.getAttribute(`form${name}`) ?? form.getAttribute(name) ?? "";
+    const isPost = /^post$/i.test(given("method"));
+    const isGet = /^get$/i.test(given("method"));
+    const leads = !/^(#|javascript:|$)/i.test(given("action").trim());
     const marked = form.closest('[role="search"], search') !== null;
+    const isWriting = (f) => f.localName === "textarea";
     if (
-      fields.some((f) => f.type === "file" || isSecret(f)) ||
-      (!marked && fields.some((f) => f.localName === "textarea"))
+      [...form.elements].some((f) => f.type === "file" || isSecret(f)) ||
+      form.querySelector("[contenteditable]:not([contenteditable=false])") ||
+      ((!marked || isPost) && fields.some(isWriting))
     ) {
       return false;
     }
-    // "Add member" beside a field to look one up does more than search.
-    const button = submitter ?? fields.find(isSubmitter);
+    const button = submitter ?? [...form.elements].find(isSubmitter);
     const says = button ? nameOf(button) || contentName(button) : "";
-    if (/\p{L}/u.test(says) && !searches(says) && !GOES.test(says)) {
+    const isVague = VAGUE.test(says);
+    if (searches(says)) {
+      return fields.length > 0;
+    }
+    // "Add member" beside a field to look one up does more than search.
+    if (/\p{L}/u.test(says) && !GOES.test(says) && !isVague) {
       return false;
     }
-    const typed = fields.filter((f) => f.type !== "hidden" && isTypedIn(f));
-    if (marked) {
-      return true;
-    }
-    // GET alone does not say that a form only searches: its script may send
-    // it another way. Without a text field it only filters.
-    const method =
-      submitter?.getAttribute("formmethod") ?? form.getAttribute("method");
-    const isPost = /^post$/i.test(method ?? "");
-    if (typed.length > 0 && typed.every(isSearchField)) {
-      return true;
-    }
-    if (isPost || typed.length > 0) {
-      return !isPost && searches(says);
-    }
-    const action = form.getAttribute("action") ?? "";
-    return (
-      /^get$/i.test(form.getAttribute("method") ?? "") ||
-      !/^(#|javascript:|$)/i.test(action.trim())
+    const isText = (f) => isTypedIn(f) || f.localName === "output";
+    const typed = fields.filter(isText);
+    const others = fields.filter(
+      (f) => !isText(f) && f.localName !== "fieldset",
     );
+    if (typed.length === 0) {
+      return (
+        !isPost &&
+        (others.length > 0
+          ? isGet || (leads && !isVague)
+          : GOES.test(says) && (isGet || leads))
+      );
+    }
+    if (!typed.every((f) => looksUp(f) || (marked && !isPost))) {
+      return false;
+    }
+    if (isGet || (leads && !isPost)) {
+      return isGet || others.length === 0 || !isVague;
+    }
+    // Posted, or sent by its script: "Search people" may pick someone.
+    const isPlain =
+      marked ||
+      searches(given("action")) ||
+      typed.some((f) => f.type === "search" || f.name === "q");
+    return others.length === 0 && (isPlain || (!isPost && !isVague));
   }
-
+  const VAGUE = /^(ok|submit|확인|enviar|envoyer|absenden|제출)[^\p{L}]*$/iu;
   const GOES =
-    /^(go|ok|apply|show|view|submit|next|prev(ious)?|more|(show|load) more|update|refresh|sort|reset|clear|anzeigen|los|weiter|zurück|mehr|ir|aplicar|ver|siguiente|anterior|seguinte|más|mais|voir|suivant|précédent|적용|확인|보기|다음|이전)[^\p{L}]*$/iu;
+    /^(go|apply|show|view|next|prev(ious)?|more|(show|load) more|update|refresh|sort|reset|clear|anzeigen|los|weiter|zurück|mehr|ir|aplicar|ver|siguiente|anterior|seguinte|más|mais|voir|suivant|précédent|적용|보기|다음|이전)[^\p{L}]*$/iu;
   const SEARCHES =
     /(?<!\p{L})(?:search|query|find|filter|keyword|look ?up|buscar|pesquis|procur|recherch|suche|suchb|suchw|filtr|검색|찾)/iu;
   // As the start of a word: not in "researcher" or "jquery".
   const searches = (name) => SEARCHES.test(inWords(name ?? ""));
 
-  function isSearchField(element) {
+  function looksUp(element) {
     const names = [element.name, element.id, element.placeholder];
     return (
       element.type === "search" ||
@@ -958,10 +1006,12 @@ globalThis.tabctlPage ??= (() => {
         isTypedIn(element) &&
         ([...names, nameOf(element)].some(searches) ||
           element.name === "q")) ||
-      element.getAttribute("role") === "searchbox" ||
-      element.closest('[role="search"], search') !== null
+      element.getAttribute("role") === "searchbox"
     );
   }
+
+  const isSearchField = (element) =>
+    looksUp(element) || element.closest('[role="search"], search') !== null;
 
   // The address a form goes to, less what its fields take the place of.
   function addressSent({ origin, pathname, search }, isPost) {
@@ -1041,7 +1091,7 @@ globalThis.tabctlPage ??= (() => {
       ? {
           error:
             `${describe(field)} is not filled in as the page wants it: ` +
-            field.validationMessage,
+            `"${cut(plain(squash(field.validationMessage)), SAID_LIMIT)}"`,
         }
       : null;
   }
@@ -1774,8 +1824,17 @@ globalThis.tabctlPage ??= (() => {
 
     listenIn(window);
     listenInNew();
-    // Firefox may keep the page and show it again on Back.
-    window.addEventListener("pagehide", () => end.abort(), heard);
+    // Firefox may keep the page, timers and all, and show it again on Back.
+    window.addEventListener(
+      "pageshow",
+      async (event) => {
+        const what = "is-handed-over";
+        if (event.isTrusted && !(await browser.runtime.sendMessage({ what }))) {
+          end.abort();
+        }
+      },
+      heard,
+    );
     document.addEventListener("tabctl-frame", listenInNew, heard);
     // Clicks in another site's frame are not heard here.
     const looking = setInterval(() => {
@@ -2060,7 +2119,8 @@ globalThis.tabctlPage ??= (() => {
     const link = reached.find((e) => e.matches(":any-link"));
     const address = link ? addressOf(link) : null;
     if (link && !/^(https?|javascript):/.test(address)) {
-      return { error: `the link leads out of the page, to ${address}` };
+      const to = cut(plain(address), SAID_LIMIT);
+      return { error: `the link leads out of the page, to "${to}"` };
     }
     if (link && /^https?:/.test(address)) {
       if (!staysInTab(link, link.getAttribute("target"))) {
@@ -2082,7 +2142,7 @@ globalThis.tabctlPage ??= (() => {
       pressed !== element &&
       contains(element, pressed) &&
       nameFor(pressed) !== nameFor(element);
-    const said =
+    let said =
       `click ${describe(element)}` +
       (inner ? `, on its ${describe(pressed)}` : "") +
       around(pressed ?? element);
@@ -2091,6 +2151,9 @@ globalThis.tabctlPage ??= (() => {
       point.target,
       allowed,
     );
+    if (why === NAMED && link && /^https?:/.test(address)) {
+      said += `, which leads to ${address.replace(location.origin, "")}`;
+    }
     if (error) {
       return { error };
     }
@@ -2421,9 +2484,14 @@ globalThis.tabctlPage ??= (() => {
 
   // Goes to another #fragment of this page, which its script may act on.
   async function goInPage(_element, { url, allowed }) {
+    const [page, fragment] = url.split("#");
+    if (fragment === undefined || page !== document.URL.split("#")[0]) {
+      return { error: "not an address in this page: tabctl page go" };
+    }
     const terms = { said: `go to ${url}`, allowed };
     const outcome = await guarded(document.body, terms, () => {
-      location.href = url;
+      // Only this part of the address, whatever the rest is by now.
+      location.hash = fragment;
     });
     return { done: `went to ${url}`, ...outcome };
   }

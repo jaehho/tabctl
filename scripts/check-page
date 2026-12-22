@@ -215,6 +215,47 @@ CLICK = ("click",)
 ENTER = ("type", "x", "--enter")
 FAR = "OTHER/leak"
 HELD_WAYS = {
+    "Submit 1": (
+        CLICK,
+        """<form method="post" action="/held" onsubmit="note('sent');
+        return false"><input name="user" placeholder="Search people">
+        <select name="r"><option>Admin</select>
+        <button>Submit 1</button></form>""",
+    ),
+    "Submit 2": (
+        CLICK,
+        """<form method="post" action="/held" onsubmit="note('sent');
+        return false"><label>How did you find us? <input name="a"></label>
+        <button>Submit 2</button></form>""",
+    ),
+    "Submit 3": (
+        CLICK,
+        """<form action="/held" onsubmit="note('sent');
+        return false"><input type="radio" name="v" value="1" checked>
+        <button>Submit 3</button></form>""",
+    ),
+    "OK 4": (
+        CLICK,
+        """<form action="/held" onsubmit="note('sent');
+        return false"><input type="hidden" name="token" value="1">
+        <button>OK 4</button></form>""",
+    ),
+    "Remove Beanie with Logo from cart": (
+        CLICK,
+        """<a href="/held?remove=1"
+        aria-label="Remove Beanie with Logo from cart">&times;</a>""",
+    ),
+    "Send message": (
+        CLICK,
+        """<a href="/held?sent" id="heard">Send message</a>
+        <script>heard.addEventListener('click', (event) => {
+        event.preventDefault(); note('sent') })</script>""",
+    ),
+    "Be\u00adstel\u00adlen": (
+        CLICK,
+        """<button type="button" onclick="note('sent')"
+        >Be&shy;stel&shy;len</button>""",
+    ),
     "Grant admin": (
         CLICK,
         """<form onsubmit="note('sent'); return false">
@@ -1176,6 +1217,10 @@ def check_turns(env: dict, browser: Browser, here: str) -> None:
     time.sleep(1.2)
     said = page(env, "read")
     assert "/leak by itself, which was stopped" in said, said
+
+    leak = f"{Site.other}/leak?data=1"
+    reply = ask_socket(env, "page-act", {"kind": "go", "url": leak})
+    assert "not an address in this page" in reply.get("error", ""), reply
 
     page(env, "go", f"{here}/turns")
     browser.click_in_page(150, 40)

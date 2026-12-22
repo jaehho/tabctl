@@ -166,6 +166,9 @@ async function takeBack(tabId, { restore = true } = {}) {
     })
     .catch(() => {});
   if (!restore) {
+    // `tabctl ungroup` does this too. A click on the button that was to
+    // take the tab back must not hand it over again.
+    noteShown(tabId);
     return;
   }
   const { groupId, pinned } = entry.home;
@@ -428,6 +431,9 @@ function hold(tabId, entry, question) {
 // cannot send messages here, but the extension's own script in a page can,
 // and only the panel speaks for the user.
 browser.runtime.onMessage.addListener((message, sender) => {
+  if (sender.tab && message.what === "is-handed-over") {
+    return Promise.resolve(handed.has(sender.tab.id));
+  }
   if (sender.tab && message.what === "stopped") {
     const entry = handed.get(sender.tab.id);
     if (entry) {
