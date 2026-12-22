@@ -26,11 +26,14 @@ function connect() {
   });
 }
 
+// Whether there was a host to tell.
 function tellHost(message) {
   try {
     port?.postMessage(message);
+    return port !== null;
   } catch (error) {
     console.warn("tabctl: cannot tell the host:", error.message);
+    return false;
   }
 }
 
@@ -123,7 +126,8 @@ const HANDLERS = {
   group: groupTabs,
   ungroup: ({ tabIds }) => browser.tabs.ungroup(tabIds).then(() => null),
   close: ({ tabIds }) => browser.tabs.remove(tabIds).then(() => null),
-  "edit-group": editGroup,
+  "edit-group": ({ groupId, ...properties }) =>
+    browser.tabGroups.update(groupId, defined(properties)).then(describeGroup),
   ...PAGE_HANDLERS, // agents.js
 };
 
@@ -181,6 +185,7 @@ async function openUrl({
   newTab = false,
   perOrigin = false,
 }) {
+  await noteOpening(url); // agents.js
   const origin = perOrigin ? originOf(url) : null;
   const found = newTab ? undefined : await findTab(url, matchParams);
   const opened = found
@@ -203,7 +208,6 @@ async function bringForward(found, url) {
     // address; the tab still comes forward.
     await browser.tabs.update(found.id, { active: true });
     await browser.windows.update(found.windowId, { focused: true });
-    noteShown(found.id);
   }
   return { tab: describeTab({ ...found, url: address }), created: false };
 }
@@ -217,13 +221,11 @@ async function openTab(url, origin) {
   if (windowId === undefined) {
     const made = await browser.windows.create({ url });
     rememberOpening(made.tabs[0], url);
-    noteShown(made.tabs[0].id);
     return { tab: describeTab(made.tabs[0]), created: true };
   }
   const tab = await browser.tabs.create({ url, windowId });
   rememberOpening(tab, url);
   await browser.windows.update(windowId, { focused: true });
-  noteShown(tab.id);
   return { tab: describeTab(tab), created: true };
 }
 
@@ -270,6 +272,7 @@ function originOf(url) {
 // history entry, and neither made active nor focused, since it follows
 // the user's work elsewhere; tab is null when no tab shows url.
 async function gotoUrl({ url, matchParams = [] }) {
+  await noteOpening(url); // agents.js
   const found = await findTab(url, matchParams);
   if (!found) {
     return { tab: null };
@@ -336,9 +339,6 @@ async function jumpTo(tab, url, { loadReplace }) {
 // default the first tab's window (Firefox's default is the window
 // focused last, which would carry the tabs off to it).
 async function groupTabs({ tabIds, groupId, windowId, ...properties }) {
-  if (groupId !== undefined) {
-    refuseMark(groupId);
-  }
   const ids = [tabIds].flat();
   const options =
     groupId === undefined
@@ -358,29 +358,19 @@ async function groupTabs({ tabIds, groupId, windowId, ...properties }) {
   return describeGroup(group);
 }
 
-function refuseMark(groupId) {
-  if (isMark(groupId)) {
-    throw new Error(
-      `group ${groupId} marks a tab handed over to agents, so it stays as it is`,
-    );
-  }
-}
-
-async function editGroup({ groupId, ...properties }) {
-  refuseMark(groupId);
-  return describeGroup(
-    await browser.tabGroups.update(groupId, defined(properties)),
-  );
-}
-
 function describeTab(t) {
+  // agents.js
+  const { url = "", title = "" } = withoutSecrets(
+    { url: t.url, title: t.title },
+    t.url,
+  );
   return {
     id: t.id,
     windowId: t.windowId,
     index: t.index,
     groupId: t.groupId ?? -1,
-    url: t.url ?? "",
-    title: t.title ?? "",
+    url,
+    title,
     active: t.active,
     pinned: t.pinned,
     lastAccessed: t.lastAccessed ?? 0,

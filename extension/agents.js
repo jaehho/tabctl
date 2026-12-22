@@ -16,6 +16,8 @@ const ACCESS = {
 // that does not answer is reported as such.
 const PAGE_TIMEOUT_MS = 3000;
 const VAULT_TIMEOUT_MS = 1000;
+// By when the host says that it has begun to read the logins.
+const VAULT_ACK_MS = 3000;
 // Longer than an action watches the page for a change (page.js, NOTICE_MS).
 const LEAVE_GRACE_MS = 1000;
 // How long a click on "Switch on" waits for the one in Firefox's prompt.
@@ -23,6 +25,7 @@ const SWITCH_MS = 60000;
 // How long the button shows that an agent has just acted.
 const ACTING_MS = 1500;
 const LOG_LENGTH = 100;
+const REFUSED_LENGTH = 100;
 
 let isOn = false;
 let switchedAt = 0;
@@ -30,7 +33,11 @@ let switchedAt = 0;
 // The tabs agents have worked in since they were switched on, by tab id: {
 //   nextRef: the number of the next element reference; it only grows, so
 //     a reference from an earlier page never names an element of a later one,
-//   seen: the fingerprint of the page as last read,
+//   seen, checked: the page as last read and as last looked at, each as a
+//     number that stands for what it showed (numberOf),
+//   shown: the last such number, and shownAs what it stands for,
+//   login: {origin, user} of the login last filled in here, for a site that
+//     asks for the password or a code on a page of its own,
 //   acting: whether an action is running,
 //   hasActed: whether an agent has done more there than read, so that where
 //     the tab goes next may be the agent's doing }
@@ -42,14 +49,20 @@ const log = [];
 const refused = new Map();
 
 // The addresses of links on pages that agents have read, and what they
-// wrote themselves: the text they typed and the addresses they went to.
+// wrote themselves: the text they typed, what the field then held, and the
+// addresses they went to.
 const offered = new Set();
 const written = [];
 const OFFERED_LENGTH = 50000;
 const WRITTEN_LENGTH = 1000;
 
-// The logins that the host holds (src/tabctl/vault.py): {state, reason}.
+// The logins that the host holds (src/tabctl/vault.py): {state, count,
+// missed, reason}; and the sites that they are for.
 let vault = { state: "off" };
+let loginSites = new Set();
+// The passwords and codes filled in since agents were switched on, as
+// {site, forms: how a page or an address may write it}.
+const filled = [];
 
 // --- The switch ---
 
@@ -60,7 +73,20 @@ async function switchOn() {
   switchedAt = 0;
   isOn = true;
   vault = { state: "loading" };
-  tellHost({ event: "agents", on: true });
+  if (!tellHost({ event: "agents", on: true })) {
+    vault = {
+      state: "failed",
+      reason: "tabctl's native host was not running when agents were switched on",
+    };
+  }
+  setTimeout(() => {
+    if (vault.state === "loading" && !vault.isBegun) {
+      vault = {
+        state: "failed",
+        reason: "the tabctl command on this computer is older than the extension",
+      };
+    }
+  }, VAULT_ACK_MS);
   showState();
 }
 
@@ -70,6 +96,9 @@ function switchOff() {
   worked.clear();
   offered.clear();
   written.length = 0;
+  filled.length = 0;
+  familiar.clear();
+  loginSites = new Set();
   vault = { state: "off" };
   tellHost({ event: "agents", on: false });
   showState();
@@ -87,6 +116,8 @@ browser.permissions.onRemoved.addListener(async () => {
     switchOff();
   }
 });
+
+// --- What the button and its panel show ---
 
 let actingUntil = 0;
 
@@ -111,18 +142,12 @@ function showState() {
   }
 }
 
-function noteActing(tab, what) {
+function noteActing({ id, ...tab }, what) {
+  const { url, title } = tellTab(tab);
   const before = log.at(-1);
   // Reading a page again and again is one entry.
-  if (before?.what !== what || before.tabId !== tab.id || before.url !== tab.url) {
-    log.push({
-      at: Date.now(),
-      tabId: tab.id,
-      title: tab.title ?? "",
-      url: tab.url,
-      site: siteOf(tab.url),
-      what,
-    });
+  if (before?.what !== what || before.tabId !== id || before.url !== url) {
+    log.push({ at: Date.now(), tabId: id, title, url, site: siteOf(url), what });
     log.splice(0, log.length - LOG_LENGTH);
   }
   actingUntil = Date.now() + ACTING_MS;
@@ -163,9 +188,16 @@ browser.runtime.onMessage.addListener((message, sender) => {
 const VISIT_SLACK_MS = 5000;
 const VISITS_LIMIT = 10000;
 
+// How long after an agent went to a site its record stays, whatever is
+// deleted from the history.
+const RECORD_MIN_MS = 3600000;
+
 // By site: {agentAt: when an agent first went there, allowed: whether the
 // user has allowed it}. A site that no agent has gone to is not here.
 let sites = null;
+// Sites found to be familiar since agents were switched on, so that a long
+// history is not searched again and again.
+const familiar = new Set();
 
 function readSites() {
   sites ??= browser.storage.local
@@ -179,7 +211,7 @@ async function saveSites() {
 }
 
 // The http or https address's origin, else null.
-function originOf(url) {
+function webOriginOf(url) {
   const parsed = URL.parse(url);
   return /^https?:$/.test(parsed?.protocol) ? parsed.origin : null;
 }
@@ -191,11 +223,22 @@ function siteOf(url) {
   return browser.publicSuffix?.getDomain(host) ?? host;
 }
 
+// Records an address that `tabctl open` or `goto` is about to load, since an
+// agent may be the one who runs it. For someone who has never switched agents
+// on, nothing is written down.
+async function noteOpening(url) {
+  if (browser.history) {
+    await noteVisit(url).catch((error) =>
+      console.warn("tabctl: cannot note a visit:", error.message),
+    );
+  }
+}
+
 // Records that an agent goes to url, before the visit is in the history.
 async function noteVisit(url) {
   const known = await readSites();
   const site = siteOf(url);
-  if (originOf(url) !== null && !known.has(site)) {
+  if (webOriginOf(url) !== null && !known.has(site)) {
     known.set(site, { agentAt: Date.now() - VISIT_SLACK_MS, allowed: false });
     await saveSites();
   }
@@ -208,10 +251,13 @@ async function allowSite(site) {
   await saveSites();
 }
 
-// Whether the user has used this site before an agent went there, or has
-// allowed it.
+// Whether the user has used this site before an agent went there, has
+// allowed it, or has a login saved for it.
 async function isFamiliar(url) {
   const site = siteOf(url);
+  if (familiar.has(site) || loginSites.has(site)) {
+    return true;
+  }
   const { agentAt = Date.now(), allowed = false } =
     (await readSites()).get(site) ?? {};
   if (allowed) {
@@ -225,21 +271,36 @@ async function isFamiliar(url) {
   });
   // A page without a title was only passed through, as the address of an
   // advertisement is.
-  return (visits ?? []).some((v) => v.title && siteOf(v.url) === site);
+  const isUsed = (visits ?? []).some((v) => v.title && siteOf(v.url) === site);
+  if (isUsed && isOn) {
+    familiar.add(site);
+  }
+  return isUsed;
 }
 
-// When the user clears the history, what is kept here of it goes too.
-function forgetSites({ allHistory }) {
-  if (allHistory) {
-    readSites().then((known) => {
-      for (const [site, { allowed }] of known) {
-        if (!allowed) {
-          known.delete(site);
-        }
-      }
-      saveSites();
-    });
+// When the user deletes a site from the history, what is kept here of it
+// goes too.
+async function forgetSites({ allHistory, urls }) {
+  familiar.clear();
+  const known = await readSites();
+  const gone = allHistory ? [...known.keys()] : new Set(urls.map(siteOf));
+  for (const site of gone) {
+    const { agentAt, allowed } = known.get(site) ?? { allowed: true };
+    if (allowed || (!allHistory && Date.now() - agentAt < RECORD_MIN_MS)) {
+      continue;
+    }
+    const left = allHistory
+      ? []
+      : await browser.history.search({
+          text: site,
+          startTime: 0,
+          maxResults: VISITS_LIMIT,
+        });
+    if (!left.some((v) => siteOf(v.url) === site)) {
+      known.delete(site);
+    }
   }
+  await saveSites();
 }
 function listenToHistory() {
   if (browser.history && !browser.history.onVisitRemoved.hasListener(forgetSites)) {
@@ -257,8 +318,9 @@ function decode(text) {
   }
 }
 
-function noteWritten(text) {
-  written.push(decode(text));
+// `isTyped` tells what the agent gave itself from what a field then held.
+function noteWritten(text, { isTyped = true } = {}) {
+  written.push({ text: decode(text), isTyped });
   written.splice(0, written.length - WRITTEN_LENGTH);
 }
 
@@ -270,18 +332,29 @@ function isWritten(href) {
   const { pathname, search, hash } = new URL(href);
   const address = decode(withoutScheme(href)).replace(/\/$/, "");
   const isBare = pathname + search + hash === "/";
+  const typed = written.filter((w) => w.isTyped).map((w) => w.text);
   return (
     !(isBare && isPlainHost(href)) &&
-    written.some((text) => text.includes(address))
+    // Also one that was typed in pieces.
+    [...written.map((w) => w.text), typed.join("")].some((text) =>
+      text.includes(address),
+    )
   );
 }
 
-// Whether the host of an address is the site itself, not a name under it,
-// which could hold anything.
+// Whether an address names a registered domain and nothing else, since a name
+// under it, a port or the digits of an IP address could hold anything.
 function isPlainHost(href) {
-  const host = new URL(href).hostname.replace(/^www\./, "");
-  const isSure = browser.publicSuffix || host.split(".").length <= 2;
-  return Boolean(isSure) && host === siteOf(href).replace(/^www\./, "");
+  const { hostname, port, username, password } = new URL(href);
+  const host = hostname.replace(/^www\./, "");
+  const isSure = browser.publicSuffix
+    ? browser.publicSuffix.getDomain(hostname) !== null
+    : /^[^.:]+\.[^.:]*[a-z][^.:]*$/i.test(host);
+  return (
+    isSure &&
+    port + username + password === "" &&
+    host === siteOf(href).replace(/^www\./, "")
+  );
 }
 
 // Throws when going to href would send something to a site that the user
@@ -291,8 +364,7 @@ async function judgeWay(tab, href, by) {
   if (await isFamiliar(href)) {
     return;
   }
-  const { origin, pathname } = new URL(href);
-  const isBare = href === origin + pathname && pathname === "/";
+  const isBare = href === `${new URL(href).origin}/`;
   const isFree = {
     agent:
       (isBare && isPlainHost(href)) || (offered.has(href) && !isWritten(href)),
@@ -309,6 +381,9 @@ function refuse(tab, url, what) {
   const times = (refused.get(site)?.times ?? 0) + 1;
   refused.delete(site);
   refused.set(site, { site, what, at: Date.now(), times });
+  if (refused.size > REFUSED_LENGTH) {
+    refused.delete(refused.keys().next().value);
+  }
   if (tab) {
     noteActing(tab, `refused: ${what}`);
   }
@@ -354,6 +429,10 @@ function entryOf(tabId) {
     worked.set(tabId, {
       nextRef: 1,
       seen: null,
+      checked: null,
+      shown: 0,
+      shownAs: null,
+      login: null,
       acting: false,
       hasActed: false,
     });
@@ -363,7 +442,7 @@ function entryOf(tabId) {
 
 // The tab, what is known of it, and the origin of its page, which every
 // later call into that page checks again.
-async function openTab(tabId) {
+async function enterTab(tabId) {
   requireOn();
   if (!Number.isInteger(tabId)) {
     throw new Error("name a tab with --tab ID: `tabctl page ls` lists them");
@@ -376,29 +455,34 @@ async function openTab(tabId) {
   if (entry.hasActed) {
     await noteVisit(tab.url);
   }
-  return { tab, entry, origin: originOf(tab.url) };
+  return { tab, entry, origin: webOriginOf(tab.url) };
+}
+
+// What may be told of a tab's address and title.
+function tellTab({ url, title = "" }) {
+  return withoutSecrets({ url, title }, url);
 }
 
 async function stateOf(tabId) {
   const tab = await browser.tabs.get(tabId);
-  const canEnter = originOf(tab.url) !== null;
+  const canEnter = webOriginOf(tab.url) !== null;
   return {
     tabId,
-    url: tab.url,
-    title: tab.title ?? "",
+    ...tellTab(tab),
     loading: tab.status === "loading",
     access: canEnter,
     unfamiliar: canEnter && !(await isFamiliar(tab.url)) ? siteOf(tab.url) : null,
   };
 }
 
-// Runs one of page.js's functions in the tab's top document and returns
-// its result; null when the page was unloaded before it had one.
-async function callPage({ tab, entry, origin }, name, args = {}) {
+// Runs one of page.js's functions in the tab's top document, or in the
+// document given and in no other, and returns {result, documentId}; the
+// result is null when the page was unloaded before it had one.
+async function callPage({ tab, entry, origin }, name, args = {}, document = null) {
   if (origin === null) {
     throw new Error(`the tab shows ${tab.url}, which tabctl cannot enter`);
   }
-  const target = { tabId: tab.id };
+  const target = { tabId: tab.id, ...(document && { documentIds: [document] }) };
   const run = async () => {
     await browser.scripting
       .executeScript({ target, files: ["page.js"], injectImmediately: true })
@@ -426,16 +510,17 @@ async function callPage({ tab, entry, origin }, name, args = {}) {
             : { error: "the page has just changed: read it again" },
       })
       .catch(() => [null]);
-    return done?.result ?? null;
+    return done;
   };
-  const result = await unlessLeft(tab.id, withTimeout(run(), name));
+  const done = await unlessLeft(tab.id, withTimeout(run(), name));
+  const result = withoutSecrets(done?.result ?? null, tab.url);
   if (result?.error) {
     throw new Error(result.error);
   }
   if (result?.nextRef) {
     entry.nextRef = Math.max(entry.nextRef, result.nextRef);
   }
-  return result;
+  return { result, documentId: done?.documentId ?? null };
 }
 
 // call's result, or null when the tab loads another page before there is
@@ -483,14 +568,25 @@ function withTimeout(promise, name) {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
+// A number that changes when what a page shows does. What it stands for
+// stays here: a hash would tell a guess at something secret from the truth.
+function numberOf(entry, { url, whole }) {
+  const shownAs = url + JSON.stringify(whole);
+  if (shownAs !== entry.shownAs) {
+    entry.shownAs = shownAs;
+    entry.shown++;
+  }
+  return entry.shown;
+}
+
 async function readPage({ tabId, controls = false }) {
-  const opened = await openTab(tabId);
-  const page = await callPage(opened, "read", { controls });
+  const opened = await enterTab(tabId);
+  const { result: page } = await callPage(opened, "read", { controls });
   if (page === null) {
     throw new Error("the page changed while it was read: read it again");
   }
   const { tab, entry, origin } = opened;
-  entry.seen = page.fingerprint;
+  entry.seen = numberOf(entry, page);
   for (const { url } of page.lines) {
     const href = url && URL.parse(url, origin)?.href;
     if (href) {
@@ -508,10 +604,19 @@ async function readPage({ tabId, controls = false }) {
   return { ...(await stateOf(tabId)), lines: page.lines };
 }
 
-// Whether the page differs from the one last read, and whether it holds
-// `text`: what `tabctl page wait` asks for again and again.
+function hasText({ whole }, text) {
+  const wanted = text.replace(/\s+/g, " ").trim().toLowerCase();
+  return whole.some(({ name, value }) =>
+    `${name ?? ""}\n${value ?? ""}`.toLowerCase().includes(wanted),
+  );
+}
+
+// Whether the page differs from the one last read, whether it still shows
+// what it did at the last call, and whether it holds `text`: what `tabctl
+// page wait` asks for again and again.
 async function checkPage({ tabId, text = null }) {
-  const opened = await openTab(tabId);
+  const opened = await enterTab(tabId);
+  const { entry } = opened;
   const state = await stateOf(tabId);
   if (!state.access) {
     return state;
@@ -521,16 +626,19 @@ async function checkPage({ tabId, text = null }) {
   let page = null;
   let problem = null;
   try {
-    page = await callPage(opened, "check", { text });
+    ({ result: page } = await callPage(opened, "read"));
   } catch (error) {
     problem = error.message;
   }
+  const before = entry.checked;
+  entry.checked = page && numberOf(entry, page);
   return {
     ...state,
     problem,
-    fingerprint: page?.fingerprint ?? null,
-    changed: page !== null && page.fingerprint !== opened.entry.seen,
-    found: page?.found ?? false,
+    isRead: page !== null,
+    changed: page !== null && entry.checked !== entry.seen,
+    still: page !== null && entry.checked === before,
+    found: page !== null && text !== null && hasText(page, String(text)),
   };
 }
 
@@ -551,7 +659,7 @@ async function alone({ entry }, task) {
 const JUDGE_TURNS = 3;
 
 async function actOnPage({ tabId, ...request }) {
-  const opened = await openTab(tabId);
+  const opened = await enterTab(tabId);
   return alone(opened, async () => {
     const { tab, entry } = opened;
     const { kind, key = "", ref = "", text = "", option = "" } = request;
@@ -560,7 +668,7 @@ async function actOnPage({ tabId, ...request }) {
       select: `choose "${option}"`,
       press: key === "Enter" && "press Enter",
     }[kind];
-    if (sends && originOf(tab.url) && !(await isFamiliar(tab.url))) {
+    if (sends && webOriginOf(tab.url) && !(await isFamiliar(tab.url))) {
       refuse(tab, tab.url, `${sends} there`);
     }
     if (kind === "type") {
@@ -572,7 +680,7 @@ async function actOnPage({ tabId, ...request }) {
     // command line, which must not be able to clear an address itself.
     let cleared = null;
     for (let turn = 0; turn < JUDGE_TURNS; turn++) {
-      result = await callPage(opened, "act", { ...request, cleared });
+      ({ result } = await callPage(opened, "act", { ...request, cleared }));
       if (!result?.leaves) {
         break;
       }
@@ -585,7 +693,10 @@ async function actOnPage({ tabId, ...request }) {
     }
     // Only a page that was unloaded gives no result, so the act was done.
     const done = `did: ${kind} ${key || ref}, and the tab left the page`;
-    const { opens, logged, ...told } = result ?? { done, changed: true };
+    const { opens, logged, holds, ...told } = result ?? { done, changed: true };
+    if (holds) {
+      noteWritten(holds, { isTyped: false });
+    }
     noteActing(tab, logged ?? told.done);
     if (opens) {
       return { ...told, changed: true, ...(await openInTab(opens, tab)) };
@@ -610,7 +721,7 @@ async function openInTab(url, opener = null) {
 async function goTo({ tabId = null, url }) {
   requireOn();
   const href = URL.parse(url)?.href;
-  if (!href || originOf(href) === null) {
+  if (!href || webOriginOf(href) === null) {
     throw new Error(`not an http or https address: ${url}`);
   }
   if (tabId === null) {
@@ -620,7 +731,7 @@ async function goTo({ tabId = null, url }) {
     noteActing(await browser.tabs.get(opened.tabId), `opened ${href}`);
     return opened;
   }
-  const opened = await openTab(tabId);
+  const opened = await enterTab(tabId);
   return alone(opened, async () => {
     const { tab, entry } = opened;
     await judgeWay(tab, href, "agent");
@@ -640,7 +751,7 @@ async function goTo({ tabId = null, url }) {
     requireOn();
     await browser.tabs.update(tabId, { url: href });
     noteActing(tab, `went to ${href}`);
-    return { ...(await stateOf(tabId)), from: tab.url, asked: href };
+    return { ...(await stateOf(tabId)), from: tellTab(tab).url, asked: href };
   });
 }
 
@@ -658,7 +769,12 @@ const waitingLogins = new Map();
 // background.js calls this with what the host says of its logins.
 function heedVault(message) {
   if (message.vault) {
-    vault = message.vault;
+    const { hosts = [], ...told } = message.vault;
+    if (isOn) {
+      vault = { ...told, isBegun: true };
+      const address = (host) => `https://${host.includes(":") ? `[${host}]` : host}`;
+      loginSites = new Set(hosts.map((host) => siteOf(address(host))));
+    }
     return;
   }
   waitingLogins.get(message.login)?.(message);
@@ -668,6 +784,7 @@ function heedVault(message) {
 function loseVault() {
   if (isOn) {
     vault = { state: "off" };
+    loginSites = new Set();
   }
 }
 
@@ -695,30 +812,94 @@ async function askVault(question) {
   return answer.fill;
 }
 
+// Keeps text from being told to anyone, wherever the site then shows it.
+function keepSecret(text, site) {
+  const encoded = encodeURIComponent(text);
+  const forms = [
+    text,
+    text.replace(/\s+/g, " ").trim(),
+    encoded,
+    encoded.replaceAll("%20", "+"),
+    encodeURI(text),
+  ];
+  filled.push({
+    site,
+    text,
+    // One of a few letters would be found in every other word.
+    forms: [...new Set(forms)].filter((form) => form.length >= SECRET_MIN),
+  });
+}
+const SECRET_MIN = 4;
+
+// told, a value to be told of the page at url, without what was filled in on
+// that site. What an agent has typed itself stays, or it could type guesses
+// and see which of them is taken out.
+function withoutSecrets(told, url) {
+  if (filled.length === 0) {
+    return told;
+  }
+  const site = siteOf(url ?? "");
+  const forms = filled
+    .filter(
+      ({ site: its, text }) =>
+        its === site &&
+        !written.some((w) => w.isTyped && w.text.includes(decode(text))),
+    )
+    .flatMap((secret) => secret.forms);
+  const clean = (value) => {
+    if (typeof value === "string") {
+      return forms.reduce((said, form) => said.replaceAll(form, "[secret]"), value);
+    }
+    if (Array.isArray(value)) {
+      return value.map(clean);
+    }
+    return value && typeof value === "object"
+      ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, clean(v)]))
+      : value;
+  };
+  return forms.length > 0 ? clean(told) : told;
+}
+
 async function logIn({ tabId, user = null }) {
-  const opened = await openTab(tabId);
+  const opened = await enterTab(tabId);
   return alone(opened, async () => {
     const { tab, entry, origin } = opened;
     if (!origin?.startsWith("https://")) {
       throw new Error("a login is filled in only on an https page");
     }
-    const form = await callPage(opened, "seekLogin");
+    const { result: form, documentId } = await callPage(opened, "seekLogin");
     if (form === null) {
       throw new Error("the page has just changed: try again");
     }
     const { wants, to } = form;
-    if (to && !(to.startsWith("https://") && siteOf(to) === siteOf(origin))) {
+    // A form may leave everything to the page's own script.
+    const isFine =
+      to === null ||
+      /^javascript:/i.test(to) ||
+      (to.startsWith("https://") && siteOf(to) === siteOf(origin));
+    if (!isFine) {
       throw new Error(`the login form goes to another site: ${to}`);
     }
-    const fill = await askVault({ origin, user, wants });
-    // The user has saved a login for it, so it is one of theirs.
-    await allowSite(siteOf(origin));
+    const before = entry.login?.origin === origin ? entry.login.user : null;
+    const fill = await askVault({ origin, user: user ?? before, wants });
+    entry.login = { origin, user: fill.user };
     entry.hasActed = true;
-    const result = await callPage(opened, "fillLogin", { ...fill, to });
+    for (const part of ["password", "code"]) {
+      if (fill[part]) {
+        keepSecret(fill[part], siteOf(origin));
+      }
+    }
+    requireOn();
+    const { result } = await callPage(
+      opened,
+      "fillLogin",
+      { ...fill, to },
+      documentId,
+    );
     const names = { user: "user name", password: "password", code: "code" };
     const what = wants.map((part) => names[part]).join(" and ");
-    const done = `filled in the saved ${what} and sent the form, once`;
-    noteActing(tab, `logged in: ${done}`);
+    const done = `filled in the saved ${what} of ${fill.user} and sent the form, once`;
+    noteActing(tab, done);
     return {
       done,
       changed: result?.changed ?? true,
@@ -730,12 +911,11 @@ async function logIn({ tabId, user = null }) {
 async function listPages() {
   requireOn();
   const tabs = await browser.tabs.query({});
-  return tabs.map(({ id, title, url, active, status }) => ({
-    tabId: id,
-    title: title ?? "",
-    url,
-    active,
-    loading: status === "loading",
+  return tabs.map((tab) => ({
+    tabId: tab.id,
+    ...tellTab(tab),
+    active: tab.active,
+    loading: tab.status === "loading",
   }));
 }
 

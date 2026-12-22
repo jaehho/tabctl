@@ -8,7 +8,9 @@ const part = (id) => document.getElementById(id);
 
 const VAULT_SAYS = {
   loading: () => "Reading your logins from Bitwarden…",
-  ready: ({ count }) => `${count} logins from Bitwarden can be filled in.`,
+  ready: ({ count, missed }) =>
+    `${count} logins from Bitwarden can be filled in` +
+    (missed ? `; rbw did not give ${missed}.` : "."),
   failed: ({ reason }) => `No logins can be filled in: ${reason}.`,
   off: () =>
     "The logins are gone. Switch agents off and on to have them read again.",
@@ -74,6 +76,15 @@ part("switch").addEventListener("click", async () => {
   show();
 });
 
+function showVault({ isOn, vault }) {
+  part("vault").textContent = isOn ? VAULT_SAYS[vault.state](vault) : "";
+  if (isOn && vault.state === "loading") {
+    // Only this line is written again: what the user is about to click
+    // must not move.
+    setTimeout(async () => showVault(await tell("state")), 500);
+  }
+}
+
 async function show() {
   const state = await tell("state");
   ({ access, isOn } = state);
@@ -82,12 +93,9 @@ async function show() {
     : "Agents are switched off.";
   part("switch").textContent = isOn ? "Switch off" : "Switch on";
   part("switch").disabled = false;
-  part("vault").textContent = isOn ? VAULT_SAYS[state.vault.state](state.vault) : "";
+  showVault(state);
   listIn("refused", state.refused.map(describeRefused));
   listIn("log", state.log.map(describeDone));
-  if (isOn && state.vault.state === "loading") {
-    setTimeout(show, 500);
-  }
 }
 
 part("switch").disabled = true;

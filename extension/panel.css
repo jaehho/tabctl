@@ -4,24 +4,45 @@
 }
 body {
   margin: 1em;
-  width: 24em;
+  width: 26em;
 }
 p {
-  margin: 0 0 0.6em;
+  margin: 0;
   overflow-wrap: anywhere;
 }
-#text {
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1em;
+}
+#lead {
   font-weight: bold;
 }
-#why {
-  opacity: 0.8;
+#vault:not(:empty) {
+  margin-top: 0.6em;
 }
-menu {
-  display: flex;
-  gap: 0.5em;
-  margin: 1em 0 0;
+h2 {
+  margin: 1.2em 0 0;
+  font-size: 1em;
+}
+ul {
+  max-height: 14em;
+  margin: 0;
   padding: 0;
+  overflow-y: auto;
+  list-style: none;
 }
-#take-back {
-  margin-inline-start: auto;
+li {
+  margin-top: 0.6em;
+}
+small {
+  display: block;
+  overflow: hidden;
+  opacity: 0.8;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+li button {
+  margin-top: 0.3em;
 }

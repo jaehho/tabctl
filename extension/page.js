@@ -564,22 +564,6 @@ globalThis.tabctlPage ??= (() => {
     );
   }
 
-  function withoutSecrets(lines) {
-    if (filled.length === 0) {
-      return lines;
-    }
-    const clean = (text) =>
-      filled.reduce((said, word) => said.replaceAll(word, "[secret]"), text);
-    return lines.map((line) => ({
-      ...line,
-      name: line.name && clean(line.name),
-      value: line.value && clean(line.value),
-      url: line.url && clean(line.url),
-      states: line.states?.map(clean),
-      options: line.options?.map(clean),
-    }));
-  }
-
   // Lines {depth, role, name, ref, value, url, states}, in page order.
   // With `controls`, only what an agent can act on, without indentation.
   function outline({ controls }) {
@@ -714,7 +698,7 @@ globalThis.tabctlPage ??= (() => {
       visit(document.body, 0, false, false);
       flush(0);
     }
-    return withoutSecrets(lines);
+    return lines;
   }
 
   // Said already by the name of a part that takes clicks, but is no control
@@ -789,36 +773,11 @@ globalThis.tabctlPage ??= (() => {
     }
   }
 
-  // Changes when what `read` shows does.
-  function fingerprintOf(lines) {
-    let hash = 0;
-    const said = document.URL + JSON.stringify(lines);
-    for (let i = 0; i < said.length; i++) {
-      hash = (Math.imul(hash, 31) + said.charCodeAt(i)) | 0;
-    }
-    return `${said.length}:${hash}`;
-  }
-
-  function read({ controls }) {
-    // A comparison is always of the whole page.
+  // {url, whole, lines}: the page as text, and of it what was asked for.
+  function read({ controls = false }) {
     const whole = outline({ controls: false });
-    return {
-      lines: controls ? outline({ controls }) : whole,
-      fingerprint: fingerprintOf(whole),
-    };
-  }
-
-  function check({ text }) {
-    const lines = outline({ controls: false });
-    const wanted = text && squash(text).toLowerCase();
-    return {
-      fingerprint: fingerprintOf(lines),
-      found:
-        wanted !== null &&
-        lines.some(({ name, value }) =>
-          `${name ?? ""}\n${value ?? ""}`.toLowerCase().includes(wanted),
-        ),
-    };
+    const lines = controls ? outline({ controls }) : whole;
+    return { url: document.URL, whole, lines };
   }
 
   // element and everything a click on it reaches, outwards, through the
@@ -980,10 +939,9 @@ globalThis.tabctlPage ??= (() => {
   }
 
   // The element to press for `element` and the point to press it at, or
-  // why a person could not press it.
-  // Where to click on an element. At the edge of the page a fixed header or
-  // footer may lie over it, and a box may lie under other parts, where its
-  // label does the same.
+  // why a person could not press it. At the edge of the page a fixed header
+  // or footer may lie over it, and a box may lie under other parts, where
+  // its label does the same.
   function pressPoint(element) {
     const near = pressPointAt(element, "nearest", false);
     if (!near.covered) {
@@ -1271,11 +1229,10 @@ globalThis.tabctlPage ??= (() => {
           "ignore scripted typing, and only the user can type there",
       };
     }
+    const holds = rich ? element.innerText : element.value;
     const reads =
-      rich || element.value === wanted
-        ? null
-        : cut(plain(element.value), NAME_LIMIT);
-    return { done, reads, changed: true };
+      rich || holds === wanted ? null : cut(plain(holds), NAME_LIMIT);
+    return { done, reads, holds, changed: true };
   }
 
   async function select(element, { option }) {
@@ -1455,10 +1412,6 @@ globalThis.tabctlPage ??= (() => {
 
   // --- Logging in ---
 
-  // Passwords and codes put in this page, which `read` never shows, also
-  // when the page shows them in another place.
-  const filled = [];
-
   const CODE_NAME =
     /\b(otp|totp|2 ?fa|mfa|(verification|authentication|authenticator|auth|login|security) ?code|one ?time ?(code|password))\b|인증 ?(번호|코드)/i;
   const USER_NAME = /user|login|e ?mail|account|identifier|아이디|이메일/i;
@@ -1476,7 +1429,11 @@ globalThis.tabctlPage ??= (() => {
     (field.getAttribute("autocomplete") ?? "").split(/\s+/).includes(use);
 
   function shownFields() {
-    const roots = [document, ...placesIn(document).filter((p) => !p.document)];
+    // Of the page itself and its components, not of its frames.
+    const roots = [
+      document,
+      ...placesIn(document).filter((place) => place.ownerDocument === document),
+    ];
     return roots
       .flatMap((root) => [...root.querySelectorAll("input")])
       .filter((e) => {
@@ -1577,7 +1534,6 @@ globalThis.tabctlPage ??= (() => {
     }
     const secrets = [found.password, ...(found.codes ?? [])].filter(Boolean);
     secrets.forEach((field) => passwords.add(field));
-    filled.push(...[password, code].filter(Boolean));
     const empty = () => secrets.forEach((field) => setText(field, ""));
     if (found.user) {
       setText(found.user, user);
@@ -1602,8 +1558,11 @@ globalThis.tabctlPage ??= (() => {
     if (form) {
       // By GET, a page whose script does not take over would put the
       // password in the address.
-      form.method = "post";
-      button?.removeAttribute("formmethod");
+      const method = button?.getAttribute("formmethod") ?? form.getAttribute("method");
+      if (/^(get)?$/i.test(method ?? "")) {
+        form.setAttribute("method", "post");
+        button?.removeAttribute("formmethod");
+      }
       keepInTab(form, button);
     }
     const point = button && pressPoint(button);
@@ -1675,7 +1634,6 @@ globalThis.tabctlPage ??= (() => {
 
   return {
     read: numbered(read),
-    check: numbered(check),
     act: numbered(act),
     seekLogin: numbered(seekLogin),
     fillLogin: numbered(fillLogin),

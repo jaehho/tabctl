@@ -325,10 +325,17 @@ def write_logins(out) -> None:
                 )
 
 
+def quit_once(*_) -> None:
+    """Exit on the first signal and heed no other: one comes for each of
+    the host's threads that ends, and would break off locking rbw."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit(1)
+
+
 def run_reader() -> None:
     """The reading process: write the logins, or why there are none, to
     standard output. It ends with the host, and still locks rbw."""
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    signal.signal(signal.SIGTERM, quit_once)
     libc = ctypes.CDLL(None, use_errno=True)
     libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
     close_memory()

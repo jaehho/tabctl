@@ -8,7 +8,7 @@ from unittest import mock
 from tabctl.cli import main
 from tabctl.client import TabctlError
 from tabctl.page import (
-    HELD_STATUS,
+    REFUSED_STATUS,
     clean_text,
     cut_text,
     fence_text,
@@ -86,12 +86,28 @@ class PageText(unittest.TestCase):
 
 
 class Commands(unittest.TestCase):
-    def test_a_held_action_has_its_own_status(self):
-        held = {"held": {"id": 1, "text": 'click button "Send" on https://x'}}
-        code, out, _, asked = run(["page", "click", "e3"], held)
-        self.assertEqual(code, HELD_STATUS)
-        self.assertIn('waits for the user: click button "Send"', out)
-        self.assertEqual(asked.call_args.args[1], "page-act")
+    def test_a_refusal_has_its_own_status(self):
+        def refuse(_path, _command, _args):
+            raise TabctlError("refused: x.example is not a site\x1b[2J")
+
+        code, out, err, _ = run(
+            ["page", "type", "e3", "hi", "--tab", "1"], refuse
+        )
+        self.assertEqual((code, out), (REFUSED_STATUS, ""))
+        self.assertIn("refused: x.example is not a site [2J", err)
+
+    def test_an_unfamiliar_site_is_named_before_its_text(self):
+        page = {
+            "tabId": 1,
+            "url": "https://x.example/",
+            "title": "X",
+            "loading": False,
+            "lines": [],
+        }
+        for site, starts in (("x.example", "UNFAMILIAR"), (None, "---")):
+            reply = {**page, "unfamiliar": site}
+            _, out, _, _ = run(["page", "read", "--tab", "1"], reply)
+            self.assertTrue(out.startswith(starts), out)
 
     def test_enter_is_not_pressed_when_the_text_was_not_taken(self):
         def refuse(_path, _command, args):
@@ -99,7 +115,9 @@ class Commands(unittest.TestCase):
                 raise TabctlError("did not take the text")
             self.fail("pressed Enter")
 
-        code, _, err, _ = run(["page", "type", "e1", "x", "--enter"], refuse)
+        code, _, err, _ = run(
+            ["page", "type", "e1", "x", "--enter", "--tab", "1"], refuse
+        )
         self.assertEqual(code, 1)
         self.assertIn("did not take", err)
 
@@ -107,7 +125,7 @@ class Commands(unittest.TestCase):
         def old(_path, command, _args):
             raise TabctlError(f"unknown command: {command}")
 
-        code, _, err, _ = run(["page", "read"], old)
+        code, _, err, _ = run(["page", "ls"], old)
         self.assertEqual(code, 1)
         self.assertIn("older than `page`", err)
 
