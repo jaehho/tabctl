@@ -213,9 +213,11 @@ globalThis.tabctlPage ??= (() => {
   }
 
   function describe(element) {
-    const role = roleOf(element) || element.localName;
-    const name = nameOf(element);
-    return name ? `${role} "${name}"` : `${role} with no name`;
+    const role = roleOf(element);
+    const name =
+      nameOf(element) || (role ? "" : contentName(element).slice(0, NAME_LIMIT));
+    const kind = role || element.localName;
+    return name ? `${kind} "${name}"` : `${kind} with no name`;
   }
 
   function isDisabled(element) {
@@ -351,7 +353,8 @@ globalThis.tabctlPage ??= (() => {
         if (block && !cell) {
           flush(depth);
         }
-        visitChildren(node, depth, named);
+        // A label's text is the name of its control, which says it.
+        visitChildren(node, depth, named || Boolean(node.control));
         if (cell) {
           text += " | ";
         } else if (block) {
@@ -1001,7 +1004,10 @@ globalThis.tabctlPage ??= (() => {
         error: `no element ${ref} on the page now: read the page again`,
       };
     }
-    return ACTIONS[kind](element, request);
+    const action = lookUp(ACTIONS, kind);
+    return action
+      ? action(element, request)
+      : { error: `unknown action: ${kind}` };
   }
 
   // Each call says from which number new references may go on, and

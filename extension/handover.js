@@ -12,6 +12,8 @@ const MARK = { title: "🤖 agent", color: "red" };
 // Below the host's REPLY_TIMEOUT_S (4 s, src/tabctl/host.py), so a page
 // that does not answer is reported as such.
 const PAGE_TIMEOUT_MS = 3000;
+// Longer than an action watches the page for a change (page.js, NOTICE_MS).
+const LEAVE_GRACE_MS = 1000;
 
 // By tab id: {
 //   origins: Set of the origins allowed in this tab,
@@ -347,8 +349,12 @@ async function settle(tabId) {
     if (question.kind === "go") {
       await browser.tabs.update(tabId, { url: question.url });
     } else if (question.kind === "act") {
-      const request = { ...question.request, approved: question.approves };
-      result = await actInPage(tabId, entry, request);
+      result = await actInPage(
+        tabId,
+        entry,
+        question.request,
+        question.approves,
+      );
       if (result.held || result.leavesTo) {
         throw new Error("the page changed what the user allowed: read it again");
       }
@@ -436,7 +442,7 @@ async function callPage(tabId, entry, name, args) {
     }
     return result ?? null;
   };
-  const result = await withTimeout(run());
+  const result = await unlessLeft(tabId, withTimeout(run(), name));
   if (result?.error) {
     throw new Error(result.error);
   }
@@ -446,7 +452,31 @@ async function callPage(tabId, entry, name, args) {
   return result;
 }
 
-function withTimeout(promise) {
+// call's result, or null when the tab loads another page before there is
+// one: Firefox may keep the page it left, frozen, and then the call never
+// ends. A load within the page (a #fragment) does not end it, hence the
+// grace.
+function unlessLeft(tabId, call) {
+  let onUpdated;
+  let timer;
+  const left = new Promise((resolve) => {
+    onUpdated = (id, { status }) => {
+      if (id === tabId && status === "loading") {
+        timer ??= setTimeout(resolve, LEAVE_GRACE_MS, null);
+      }
+    };
+    browser.tabs.onUpdated.addListener(onUpdated, {
+      tabId,
+      properties: ["status"],
+    });
+  });
+  return Promise.race([call, left]).finally(() => {
+    clearTimeout(timer);
+    browser.tabs.onUpdated.removeListener(onUpdated);
+  });
+}
+
+function withTimeout(promise, name) {
   let timer;
   const late = new Promise((_, reject) => {
     timer = setTimeout(
@@ -454,7 +484,11 @@ function withTimeout(promise) {
         reject(
           new Error(
             "the page did not answer: it may be busy, or show a dialog that " +
-              "only the user can answer",
+              "only the user can answer" +
+              (name === "act"
+                ? ". The action may have been done: read the page before " +
+                  "trying again"
+                : ""),
           ),
         ),
       PAGE_TIMEOUT_MS,
@@ -528,9 +562,15 @@ async function actOnPage({ tabId: asked, ...request }) {
   return { ...result, ...(await stateOf(tabId, entry)) };
 }
 
-async function actInPage(tabId, entry, request) {
-  const allowed = [...entry.origins];
-  const result = await callPage(tabId, entry, "act", { ...request, allowed });
+// approved is what the user has allowed, in the words the panel showed.
+// It is set here, after the request's own fields: the request comes from
+// the command line, which must not be able to approve itself.
+async function actInPage(tabId, entry, request, approved = null) {
+  const result = await callPage(tabId, entry, "act", {
+    ...request,
+    allowed: [...entry.origins],
+    approved,
+  });
   // Only a page that was unloaded gives no result, so the act was done.
   return result ?? { done: request.kind, changed: true };
 }

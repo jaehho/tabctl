@@ -1,0 +1,696 @@
+#!/usr/bin/python3 -I
+"""Check `tabctl page` in a headless Firefox with a scratch profile.
+
+It runs in the same isolation as check-firefox, whose setup it uses. The
+user's part, clicking the toolbar button and answering Firefox's prompt
+and tabctl's panel, is done in Firefox's own windows through Marionette,
+which this scratch Firefox is started with for that alone.
+
+Usage: scripts/check-page [--keep] [page | tab]   (one part only; --keep
+leaves the scratch dir)
+"""
+
+import http.server
+import importlib.machinery
+import importlib.util
+import itertools
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import ClassVar
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_script(name: str):
+    path = ROOT / "scripts" / name
+    module_name = name.replace("-", "_")
+    loader = importlib.machinery.SourceFileLoader(module_name, str(path))
+    spec = importlib.util.spec_from_loader(module_name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+sys.dont_write_bytecode = True
+base = load_script("check-firefox")
+wait_for = base.wait_for
+HELD = 3
+
+FORM_PAGE = """<!doctype html><title>Form</title>
+<style>#hidden { display: none } .far { margin-top: 3000px }</style>
+<h1>Sign up</h1>
+<p>Plain words with a <a href="/second">link to more</a> inside.</p>
+<p id="hidden">unseen words</p>
+<p>\u200bzero\u202ewidth\U000e0041</p>
+<label for="name">Your name</label><input id="name">
+<input id="controlled" aria-label="Controlled">
+<input type="password" id="pw" aria-label="Secret word" value="hunter2">
+<button type="button" id="reveal">Show it</button>
+<input autocomplete="cc-number" aria-label="Card" value="4111">
+<select aria-label="Color"><option>Red<option>Green<option>Blue</select>
+<label><input type="checkbox" id="agree"> I agree</label>
+<div contenteditable aria-label="Letter">Dear</div>
+<ul><li>one</li><li>two</li></ul>
+<table><tr><th>City<th>Rain</tr><tr><td>Porto<td>112</tr></table>
+<button type="button" id="next">Next</button>
+<button type="button" id="dead">Dead</button>
+<button type="button" id="picky">Picky</button>
+<button type="button" id="send">Send</button>
+<button type="button" id="asks">Asks</button>
+<div id="card" tabindex="0">A clickable card</div>
+<form id="login" action="/login" method="post">
+  <input aria-label="User"><button>Continue</button></form>
+<form id="find" action="/find"><input name="q" aria-label="Find">
+  <button>Go</button></form>
+<input type="file" aria-label="Attach">
+<a href="/second" target="_blank">In a new tab</a>
+<a id="away">Elsewhere</a>
+<iframe srcdoc="<button>Inner</button>"></iframe>
+<p id="log"></p>
+<p class="far" id="end">the very end</p>
+<script>
+const log = (text) => { document.querySelector("#log").textContent += text; };
+const on = (id, type, f) =>
+  document.getElementById(id).addEventListener(type, f);
+document.getElementById("away").href = "OTHER/arrived";
+on("next", "click", (e) => log(` next:${e.isTrusted}`));
+on("picky", "click", (e) => { if (e.isTrusted) log(" picky"); });
+on("send", "click", () => log(" sent"));
+on("card", "click", () => log(" card"));
+on("agree", "change", (e) => log(` agree:${e.target.checked}`));
+on("asks", "click", () => setTimeout(() => confirm("Really?"), 0));
+on("reveal", "click", () => { document.getElementById("pw").type = "text"; });
+// React puts a setter of its own over a field's value and drops an input
+// event whose value it has already seen there.
+const field = document.getElementById("controlled");
+let seen = "";
+const native = Object.getOwnPropertyDescriptor(
+  HTMLInputElement.prototype, "value");
+Object.defineProperty(field, "value", {
+  get() { return native.get.call(this); },
+  set(v) { seen = v; native.set.call(this, v); },
+});
+field.addEventListener("input", () => {
+  if (field.value !== seen) { seen = field.value; log(` react:${seen}`); }
+});
+</script>"""
+
+SECOND_PAGE = """<!doctype html><title>Second</title><h1>Second page</h1>
+<button>Back there</button><p id="late"></p>
+<script>setTimeout(() => {
+  document.querySelector("#late").textContent = "came late"; }, 1500);
+</script>"""
+
+ACT_AS_PAGE = """<!doctype html><title>Moves</title><h1>Moves on</h1>
+<script>setTimeout(() => { location.href = "OTHER/arrived"; }, 1500);
+</script>"""
+
+
+TAB_KEY, ENTER_KEY = "\ue004", "\ue007"  # as WebDriver writes them
+PANEL_IS_OPEN = (
+    "return [...document.querySelectorAll('browser')].some("
+    "(b) => b.currentURI?.spec.includes('ask.html') "
+    "&& b.getBoundingClientRect().width > 0)"
+)
+
+
+class Site(http.server.BaseHTTPRequestHandler):
+    """The pages above; every path asked for goes in `loads`."""
+
+    loads: ClassVar[list[str]] = []
+    other: ClassVar[str] = ""
+    pages: ClassVar[dict[str, str]] = {
+        "/form": FORM_PAGE,
+        "/second": SECOND_PAGE,
+        "/moves": ACT_AS_PAGE,
+    }
+
+    def do_GET(self):
+        Site.loads.append(f"{self.command} {self.headers['Host']}{self.path}")
+        path = urlsplit(self.path).path
+        page = Site.pages.get(path, f"<title>{path}</title><p>At {path}")
+        body = page.replace("OTHER", Site.other).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_POST = do_GET  # noqa: N815
+
+    def log_message(self, *_):
+        pass
+
+
+class Browser:
+    """Firefox's own windows, driven through Marionette as the user."""
+
+    def __init__(self, port: int):
+        self._sock = socket.create_connection(("127.0.0.1", port), 10)
+        self._sock.settimeout(30)
+        self._file = self._sock.makefile("rb")
+        self._ids = itertools.count(1)
+        self._read()
+        self._send("WebDriver:NewSession", {})
+        self._send("Marionette:SetContext", {"value": "chrome"})
+
+    def _read(self):
+        size = b""
+        while (char := self._file.read(1)) != b":":
+            size += char
+        return json.loads(self._file.read(int(size)))
+
+    def _send(self, command: str, params: dict):
+        body = json.dumps([0, next(self._ids), command, params]).encode()
+        self._sock.sendall(str(len(body)).encode() + b":" + body)
+        _, _, error, result = self._read()
+        if error:
+            raise AssertionError(f"{command}: {error}")
+        return result
+
+    def run(self, script: str, *args):
+        """The value script returns, run in the browser window."""
+        params = {"script": script, "args": list(args), "newSandbox": False}
+        return self._send("WebDriver:ExecuteScript", params)["value"]
+
+    def click(self, selector: str) -> None:
+        """A real click on an element of Firefox's own interface."""
+        element = self._send(
+            "WebDriver:FindElement",
+            {"using": "css selector", "value": selector},
+        )["value"]
+        (element_id,) = element.values()
+        self._send("WebDriver:ElementClick", {"id": element_id})
+
+    def click_button(self) -> None:
+        """Click tabctl's button in the toolbar."""
+        self.click("#tabctl_jaeho_dev-BAP")
+
+    def answer_prompt(self, *, allow: bool) -> None:
+        """Answer Firefox's own question about a site."""
+        wait_for(
+            "Firefox's prompt",
+            lambda: self.run(
+                "return PopupNotifications.panel.state === 'open' && "
+                "!!PopupNotifications.panel.firstElementChild"
+            ),
+            10,
+        )
+        which = "button" if allow else "secondaryButton"
+        # Firefox ignores a click on a prompt that has just come up.
+        time.sleep(1)
+        self.run(
+            "PopupNotifications.panel.firstElementChild[arguments[0]].click()",
+            which,
+        )
+
+    def press_shortcut(self) -> None:
+        """Give tabctl's button a shortcut, as about:addons does, and
+        run the command it stands for."""
+        self.run(
+            "const { extension } ="
+            " WebExtensionPolicy.getByID('tabctl@jaeho.dev');"
+            "return extension.shortcuts.updateCommand({"
+            " name: '_execute_action', shortcut: 'Ctrl+Alt+H' })"
+        )
+        self.press_keys_held("\ue009", "\ue00a", "h")
+
+    def press_keys_held(self, *keys: str) -> None:
+        actions = [{"type": "keyDown", "value": k} for k in keys]
+        actions += [{"type": "keyUp", "value": k} for k in reversed(keys)]
+        keyboard = {"type": "key", "id": "keyboard", "actions": actions}
+        self._send("WebDriver:PerformActions", {"actions": [keyboard]})
+
+    def press_keys(self, *keys: str) -> None:
+        for key in keys:
+            self.press_keys_held(key)
+
+    def answer_panel(self, answer: str) -> None:
+        """Open tabctl's panel and press a button by keyboard: the
+        first Tab goes into the panel, each next one to a button."""
+        self.click_button()
+        wait_for("tabctl's panel", lambda: self.run(PANEL_IS_OPEN), 10)
+        # The panel asks the background for the question first.
+        time.sleep(0.7)
+        tabs = 2 + ("allow", "refuse").index(answer)
+        self.press_keys(*[TAB_KEY] * tabs)
+        time.sleep(0.3)
+        self.press_keys(ENTER_KEY)
+
+    def accept_dialog(self) -> None:
+        """Answer the dialog that the page on show has opened."""
+        self.run(
+            "gBrowser.getTabDialogBox(gBrowser.selectedBrowser)"
+            ".getContentDialogManager()._dialogs[0]._frame.contentDocument"
+            ".getElementById('commonDialog').acceptDialog()"
+        )
+
+    def reload_extension(self) -> None:
+        self.run(
+            "const { AddonManager } = ChromeUtils.importESModule("
+            "'resource://gre/modules/AddonManager.sys.mjs');"
+            "return AddonManager.getAddonByID('tabctl@jaeho.dev')"
+            ".then(async (a) => { await a.disable(); await a.enable(); })"
+        )
+
+    def badge(self) -> str:
+        return self.run(
+            "return document.querySelector("
+            "'#tabctl_jaeho_dev-BAP')?.getAttribute('badge') ?? ''"
+        )
+
+    def marks(self) -> list[int]:
+        """How many tabs each group that marks a hand-over holds."""
+        return self.run(
+            "return gBrowser.tabGroups.filter(g => g.label === '🤖 agent')"
+            ".map(g => g.tabs.length)"
+        )
+
+
+def page(env: dict, *args: str, status: int = 0) -> str:
+    """Run `tabctl page`; its output, once its exit status is right."""
+    out = base.run_tabctl(env, "page", *args)
+    said = out.stdout + out.stderr
+    assert out.returncode == status, (args, out.returncode, said)
+    return said.strip()
+
+
+def ref_of(text: str, label: str) -> str:
+    """The reference on the line of text that has label."""
+    line = next((ln for ln in text.splitlines() if label in ln), None)
+    assert line, f"no {label!r} in:\n{text}"
+    return re.search(r"\[(e\d+)\]", line)[1]
+
+
+def lines_with(text: str, *labels: str) -> list[str]:
+    return [ln for ln in text.splitlines() if any(x in ln for x in labels)]
+
+
+def log_of(env: dict) -> str:
+    """What the form page has written down of what was done to it."""
+    text = page(env, "read").splitlines()
+    return text[text.index("the very end") - 1]
+
+
+def hand_over(browser: Browser, *, prompt: bool = False) -> None:
+    """Hand the tab on show over, answering Firefox's prompt if it is
+    to come."""
+    browser.click_button()
+    if prompt:
+        browser.answer_prompt(allow=True)
+    wait_for("the hand-over", lambda: browser.badge() == "on", 10)
+
+
+def open_tab(env: dict, url: str) -> int:
+    before = len(Site.loads)
+    tab = base.tabctl(env, "open", url, "--new", "--json")["tab"]["id"]
+    wait_for(f"{url} to load", lambda: len(Site.loads) > before)
+    wait_for(
+        f"{url} to show",
+        lambda: any(
+            t["id"] == tab and t["url"] == url
+            for t in base.tabctl(env, "ls", "--json")["tabs"]
+        ),
+    )
+    return tab
+
+
+def check_page_part(env: dict, browser: Browser, sites: list[str]) -> None:
+    """What an agent can do in a handed-over page."""
+    check_hand_over(env, browser, sites[0])
+    check_read(env)
+    check_act(env)
+    check_held(env, browser)
+    check_dialog(env, browser)
+
+
+def check_tab_part(env: dict, browser: Browser, sites: list[str]) -> None:
+    """Which tabs and sites it can do that in."""
+    tab = open_tab(env, f"{sites[0]}/form")
+    hand_over(browser, prompt=True)
+    check_sites(env, browser, *sites)
+    check_marks(env, browser, sites[0], tab)
+    check_homes(env, browser, sites[0])
+    check_restart(env, browser, sites[0])
+
+
+PARTS = {"page": check_page_part, "tab": check_tab_part}
+
+
+def check_hand_over(env: dict, browser: Browser, here: str) -> None:
+    """Only the button hands a tab over, and only once Firefox has the
+    user's word for the site."""
+    assert "no tab is handed over" in page(env, "ls")
+    tab = open_tab(env, f"{here}/form")
+    for args in (("read",), ("click", "e1"), ("go", f"{here}/second")):
+        assert "handed over" in page(env, *args, "--tab", str(tab), status=1)
+    for name in ("page-hand-over", "handOver", "hand-over"):
+        out = ask_socket(env, name, {"tabId": tab})
+        assert "unknown command" in out["error"], out
+    browser.click_button()
+    browser.answer_prompt(allow=False)
+    time.sleep(0.5)
+    assert "no tab is handed over" in page(env, "ls"), "refused in Firefox"
+    hand_over(browser, prompt=True)
+    assert browser.marks() == [1], browser.marks()
+    print("ok: only the toolbar button hands a tab over, and marks it")
+
+
+def ask_socket(env: dict, command: str, args: dict) -> dict:
+    """Send a request past the command line, as any program could."""
+    path = Path(env["XDG_RUNTIME_DIR"]) / "tabctl" / "host.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(6)
+        sock.connect(str(path))
+        sock.sendall(json.dumps({"cmd": command, "args": args}).encode())
+        sock.sendall(b"\n")
+        return json.loads(sock.makefile("rb").readline())
+
+
+def check_read(env: dict) -> None:
+    text = page(env, "read")
+    first, *_, last = text.splitlines()
+    mark = re.match(r"--- page text (\w{8}) from ", first)[1]
+    assert last == f"--- end of page text {mark} ---", last
+    for line in (
+        'heading "Sign up" (level 1)',
+        "zerowidth",
+        "listitem two",
+        "row Porto | 112",
+        "the very end",
+        '  button "Inner"',
+    ):
+        assert lines_with(text, line), (line, text)
+    for unseen in ("unseen words", "hunter2", "4111"):
+        assert unseen not in text, unseen
+    raw = page(env, "read", "--json")
+    assert "hunter2" not in raw and "4111" not in raw
+    controls = page(env, "read", "--controls")
+    assert "Plain words" not in controls, controls
+    assert ref_of(controls, '"Next"') == ref_of(text, '"Next"')
+    page(env, "click", ref_of(text, "Show it"))
+    revealed = page(env, "read")
+    assert "hunter2" not in revealed, "a password shown by the page"
+    print("ok: read gives the page as text, without what is secret or hidden")
+
+
+def check_act(env: dict) -> None:
+    text = page(env, "read")
+
+    def on(command: str, label: str, *more: str, status: int = 0) -> str:
+        return page(env, command, ref_of(text, label), *more, status=status)
+
+    assert "nothing on" not in on("click", '"Next"')
+    assert "ignore scripted" in on("click", '"Picky"')
+    on("click", "I agree")
+    on("click", "clickable card")
+    on("type", "Your name", "Ann")
+    on("type", "Your name", " Lee", "--append")
+    on("type", "Controlled", "xyz")
+    on("type", "Letter", "Hello\nthere")
+    on("select", '"Color"', "Green")
+    assert "no choice" in on("select", '"Color"', "Pink", status=1)
+    assert "the user fills it in" in on("type", "Secret", "x", status=1)
+    assert "the user fills it in" in on("type", '"Card"', "4", status=1)
+    assert "opens a new tab" in on("click", "In a new tab", status=1)
+    assert "100%" in page(env, "scroll", "bottom")
+    after = page(env, "read")
+    for line in (
+        '= "Ann Lee"',
+        '= "Hello there"',
+        '= "Green" of',
+        "(checked)",
+    ):
+        assert lines_with(after, line), (line, after)
+    log = log_of(env)
+    assert log == "next:false agree:true card react:xyz", log
+    assert "no element e999" in page(env, "click", "e999", status=1)
+    print("ok: click, type, select and scroll act as scripts do, untrusted")
+
+
+def check_held(env: dict, browser: Browser) -> None:
+    """What sends or submits happens only on Allow, as shown."""
+    text = page(env, "read")
+    send = ref_of(text, '"Send"')
+    page(env, "click", send, status=HELD)
+    assert browser.badge() == "?"
+    assert "waits for the user" in page(env, "ls")
+    page(env, "wait", "--answer", "--timeout", "0", status=HELD)
+    browser.answer_panel("refuse")
+    assert "refused" in page(env, "wait", "--answer", status=1)
+    # `approved` is the background's word to the page, not a caller's.
+    forged = ask_socket(
+        env,
+        "page-act",
+        {"kind": "click", "ref": send, "approved": 'click button "Send"'},
+    )
+    assert "held" in forged["result"], forged
+    page(env, "cancel")
+    assert "sent" not in log_of(env), log_of(env)
+    page(env, "click", send, status=HELD)
+    browser.answer_panel("allow")
+    assert "clicked button" in page(env, "wait", "--answer")
+    assert log_of(env).endswith(" sent"), log_of(env)
+
+    user = ref_of(text, '"User"')
+    page(env, "click", ref_of(text, '"Continue"'), status=HELD)
+    page(env, "cancel")
+    page(env, "type", user, "ann", "--enter", status=HELD)
+    page(env, "cancel")
+    page(env, "press", "Enter", ref_of(text, "Letter"), status=HELD)
+    page(env, "cancel")
+    assert not any("/login" in x for x in Site.loads), Site.loads
+    page(env, "type", ref_of(text, '"Find"'), "rain", "--enter")
+    page(env, "wait", "--url", "*/find?q=rain")
+    # A reference from the page before must hit nothing on this one.
+    page(env, "click", send, status=1)
+    print("ok: sending and submitting wait for Allow, a search does not")
+
+
+def check_dialog(env: dict, browser: Browser) -> None:
+    here = page(env, "ls", "--json")
+    url = json.loads(here)[0]["url"].replace("/find?q=rain", "/form")
+    page(env, "go", url)
+    asks = ref_of(page(env, "read"), '"Asks"')
+    said = page(env, "click", asks, status=1)
+    assert "only the user can answer" in said, said
+    assert "may have been done" in said, said
+    browser.accept_dialog()
+    wait_for(
+        "the page to act again",
+        lambda: (
+            base.run_tabctl(env, "page", "scroll", "top").returncode == 0
+            and "at "
+            in page(env, "click", ref_of(page(env, "read"), '"Next"'))
+        ),
+        10,
+    )
+    print("ok: a page that shows a dialog is reported, not waited for")
+
+
+def check_sites(
+    env: dict, browser: Browser, here: str, port: str, there: str
+) -> None:
+    """Neither an address, a link nor the page itself takes the agent to
+    a site the user has not allowed in this tab; another port counts as
+    another site, though Firefox's own permission is for the host."""
+    page(env, "go", f"{here}/second")
+    page(env, "wait", "--text", "came late")
+    back = ref_of(page(env, "read"), "Back there")
+    before = len(Site.loads)
+    page(env, "go", f"{port}/arrived?with=data", status=HELD)
+    page(env, "cancel")
+    page(env, "go", f"{there}/arrived?with=data", status=HELD)
+    page(env, "cancel")
+    page(env, "go", "file:///etc/passwd", status=1)
+    page(env, "go", "about:config", status=1)
+    assert len(Site.loads) == before, Site.loads[before:]
+    page(env, "go", f"{here}/form")
+    away = ref_of(page(env, "read"), "Elsewhere")
+    assert int(away[1:]) > int(back[1:]), "a reference used twice"
+    before = len(Site.loads)
+    page(env, "click", away, status=HELD)
+    assert len(Site.loads) == before, Site.loads[before:]
+    page(env, "cancel")
+
+    page(env, "go", f"{here}/moves")
+    page(env, "wait", "--url", f"{there}/*", status=HELD)
+    assert "not allowed" in page(env, "read", status=1)
+    page(env, "wait", status=HELD)
+    assert browser.badge() == "?", browser.badge()
+    browser.answer_panel("allow")
+    browser.answer_prompt(allow=True)
+    page(env, "wait", "--answer")
+    assert "At /arrived" in page(env, "read")
+    page(env, "go", f"{here}/second")
+    page(env, "read")
+    print("ok: each site and port in a handed-over tab needs his word")
+
+
+def check_marks(env: dict, browser: Browser, here: str, tab: int) -> None:
+    """The mark and the hand-over cannot come apart."""
+    group = next(
+        t["groupId"]
+        for t in base.tabctl(env, "ls", "--json")["tabs"]
+        if t["id"] == tab
+    )
+    renamed = base.run_tabctl(env, "edit-group", str(group), "--title", "x")
+    assert "stays as it is" in renamed.stderr, renamed
+    other = open_tab(env, f"{here}/second")
+    base.tabctl(env, "group", str(other), "--into", str(group))
+    wait_for(
+        "a stray to leave the mark",
+        lambda: browser.marks() == [1],
+        5,
+    )
+    page(env, "read", "--tab", str(other), status=1)
+    base.run_tabctl(env, "group", str(other), "--title", "🤖 agent")
+    wait_for(
+        "a forged mark to go",
+        lambda: browser.marks() == [1],
+        5,
+    )
+    page(env, "read", "--tab", str(other), status=1)
+    # It works in the background, while another tab is on show.
+    assert "Second page" in page(env, "read", "--tab", str(tab))
+    base.tabctl(env, "ungroup", str(tab))
+    wait_for(
+        "the hand-over to end with its mark",
+        lambda: "no tab is handed over" in page(env, "ls"),
+        5,
+    )
+    print("ok: a tab out of its mark is taken back, and no other gets in")
+
+
+def check_homes(env: dict, browser: Browser, here: str) -> None:
+    """A click takes the tab back, to where it was."""
+
+    def tab_now(tab: int) -> dict:
+        tabs = base.tabctl(env, "ls", "--json")["tabs"]
+        return next(t for t in tabs if t["id"] == tab)
+
+    tab = open_tab(env, f"{here}/second")
+    mate = open_tab(env, f"{here}/form")
+    base.tabctl(env, "group", str(mate), str(tab), "--title", "mine")
+    home = tab_now(tab)["groupId"]
+    # The site is still allowed from before, so Firefox does not ask.
+    hand_over(browser)
+    assert tab_now(mate)["groupId"] != home, "the tab on show was marked"
+    page(env, "read")
+    browser.click_button()
+    wait_for("its group again", lambda: tab_now(mate)["groupId"] == home, 5)
+    page(env, "read", status=1)
+    base.tabctl(env, "ungroup", str(mate))
+    browser.run("gBrowser.pinTab(gBrowser.selectedTab)")
+    hand_over(browser)
+    assert not tab_now(mate)["pinned"]
+    browser.click_button()
+    wait_for("the tab to be pinned again", lambda: tab_now(mate)["pinned"], 5)
+    browser.press_shortcut()
+    wait_for("the hand-over", lambda: browser.badge() == "on", 10)
+    base.tabctl(env, "close", str(mate))
+    assert "no tab is handed over" in page(env, "ls")
+    print("ok: a click takes a tab back to its group or pin; closing ends it")
+
+
+def check_restart(env: dict, browser: Browser, here: str) -> None:
+    """When the extension starts anew it holds no tab, and no mark is
+    left to say that it does."""
+    open_tab(env, f"{here}/second")
+    hand_over(browser)
+    browser.reload_extension()
+    wait_for("the marks to go", lambda: browser.marks() == [], 15)
+    wait_for(
+        "the host to answer again",
+        lambda: (
+            "no tab is handed over"
+            in base.run_tabctl(env, "page", "ls").stdout
+        ),
+        15,
+    )
+    print("ok: a restarted extension holds no tab and leaves no mark")
+
+
+def main() -> int:
+    if base.FIREFOX is None:
+        print("check-page: no firefox on PATH", file=sys.stderr)
+        return 1
+    keep = "--keep" in sys.argv[1:]
+    part = next((a for a in sys.argv[1:] if a in PARTS), None)
+    if part is None:
+        # Each part has a Firefox of its own, so they run side by side.
+        command = [sys.executable, "-I", __file__, *sys.argv[1:]]
+        runs = [subprocess.Popen([*command, name]) for name in PARTS]
+        return max(run.wait() for run in runs)
+    scratch = Path(tempfile.mkdtemp(prefix="tabctl-check-"))
+    env = base.write_profile(scratch)
+    with (scratch / "profile" / "user.js").open("a") as prefs:
+        prefs.write('user_pref("marionette.port", 0);\n')
+    # Two ports of one host, and another host.
+    servers = [
+        http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        for _ in range(2)
+    ]
+    for server in servers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    here, port = (f"http://127.0.0.1:{s.server_address[1]}" for s in servers)
+    Site.other = here.replace("127.0.0.1", "localhost")
+    log = (scratch / "firefox.log").open("w")
+    firefox = subprocess.Popen(
+        [
+            base.FIREFOX,
+            "--headless",
+            "--no-remote",
+            "--marionette",
+            "--profile",
+            str(scratch / "profile"),
+            "about:blank",
+        ],
+        # What lets Marionette reach Firefox's own windows.
+        env={**env, "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS": "1"},
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    try:
+        active = scratch / "profile" / "MarionetteActivePort"
+        wait_for("Marionette", lambda: active.exists() and active.read_text())
+        browser = Browser(int(active.read_text()))
+        wait_for(
+            "the host's socket",
+            (scratch / "run" / "tabctl" / "host.sock").exists,
+        )
+        PARTS[part](env, browser, [here, port, Site.other])
+    except AssertionError as error:
+        traceback.print_exc()
+        print(f"FAIL: {error}\nFirefox's log: {scratch / 'firefox.log'}")
+        keep = True
+        return 1
+    finally:
+        os.killpg(firefox.pid, signal.SIGTERM)
+        firefox.wait(timeout=30)
+        for server in servers:
+            server.shutdown()
+        if keep:
+            print(f"scratch kept: {scratch}")
+        else:
+            shutil.rmtree(scratch)
+    print(f"all checks of the {part} part passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
