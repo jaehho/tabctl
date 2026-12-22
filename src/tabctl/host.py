@@ -8,7 +8,9 @@ way: {"cmd", "args"} in, {"ok", "result" | "error"} out.
 
 The extension also says when a tab's address changes, as {"event":
 "url", "tabId"}, and the host puts that tab in its rule's group, by
-the rules file as it is then.
+the rules file as it is then. And it says when the user switches agents
+on or off, and what login a page takes, which vault.py answers; neither
+passes through the socket.
 """
 
 import asyncio
@@ -24,6 +26,7 @@ from pathlib import Path
 from tabctl import __version__
 from tabctl.model import parse_listing
 from tabctl.rules import plan_tab_steps, read_rules, step_request
+from tabctl.vault import Vault, close_memory
 
 LENGTH = struct.Struct("=I")
 REPLY_TIMEOUT_S = 4.0
@@ -175,6 +178,7 @@ async def run_host(
 ) -> None:
     """Relay requests on the socket at path until Firefox lets go, and
     group tabs by the rules at rules_path as their addresses change."""
+    close_memory()
     loop = asyncio.get_running_loop()
     from_firefox = asyncio.StreamReader()
     await loop.connect_read_pipe(
@@ -187,6 +191,7 @@ async def run_host(
 
     relay = Relay(send)
     moved: asyncio.Queue[int] = asyncio.Queue()
+    vault = Vault(send)
 
     async def serve(reader, writer):
         try:
@@ -203,7 +208,9 @@ async def run_host(
                 message = await read_native(from_firefox)
             except asyncio.IncompleteReadError:
                 return
-            if "event" in message:
+            if message.get("event") in ("agents", "login"):
+                vault.heed(message)
+            elif "event" in message:
                 take_event(message, moved)
             else:
                 relay.settle(message)
@@ -223,6 +230,7 @@ async def run_host(
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
+        vault.close()
         for task in tasks:
             task.cancel()
         server.close()
