@@ -32,6 +32,7 @@ READ_LIMIT = 20_000
 WAIT_S = 15.0
 USER_WAIT_S = 12
 POLL_S = 0.5
+SLOW_POLL_S = 2
 # Joiners shape words and emoji, so they stay when the rest of their
 # category, which nobody can see, goes.
 JOINERS = "\u200c\u200d"
@@ -290,7 +291,8 @@ def describe_act(result: dict) -> str:
         lines.append(
             "nothing on the page has changed yet: `tabctl page wait`, then "
             "read it. Some sites ignore scripted clicks and keys; if this one "
-            "does, the user has to do it. Don't repeat the action"
+            "does, the user has to do it. A download may have started. Don't "
+            "repeat the action"
         )
     if "url" in result:
         lines.append(describe_place(result))
@@ -394,8 +396,20 @@ def go_to(args: argparse.Namespace, ask: Ask) -> int:
         lambda now, _: not now["loading"] or not now["access"],
         timeout=WAIT_S,
     )
+    if state.get("timedOut"):
+        done = f"asked for, and still loading after {WAIT_S:g} s"
+    elif "done" in before:
+        done = before["done"]
+    elif state["url"] == before["from"] != before["asked"]:
+        done = (
+            "asked for, but the tab is at the address it was at: this may be "
+            "a download or an address that leads back, or Firefox may be "
+            "asking the user whether to leave the page"
+        )
+    else:
+        done = "loaded"
     return report(
-        args, state, describe_act({"done": "loaded", **state, "changed": True})
+        args, state, describe_act({"done": done, **state, "changed": True})
     )
 
 
@@ -421,10 +435,14 @@ def poll(
     last one, with `timedOut`, after timeout seconds."""
     end = time.monotonic() + timeout
     before = None
+    took = 0.0
     while True:
-        # The address changes a moment after a load is asked for.
-        time.sleep(POLL_S)
+        # The address changes a moment after a load is asked for. A long
+        # page is held up while it is read, so it is read less often.
+        time.sleep(max(POLL_S, min(3 * took, SLOW_POLL_S)))
+        asked = time.monotonic()
         now = ask("page-check", request)
+        took = time.monotonic() - asked
         if done(now, before):
             return now
         if time.monotonic() >= end:

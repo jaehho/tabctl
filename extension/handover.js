@@ -723,7 +723,8 @@ async function checkPage({ tabId: asked, text = null, answer = false }) {
     entry.question.untold = false;
     return { ...state, further: true };
   }
-  if (!state.access) {
+  // Reading a long page holds it up, and an answer is not in the page.
+  if (!state.access || answer) {
     return state;
   }
   // A page that is just being replaced fails; the next call finds the new
@@ -856,7 +857,7 @@ async function goTo({ tabId: asked, url }) {
   }
   entry.note = null;
   await browser.tabs.update(tabId, { url });
-  return stateOf(tabId, entry);
+  return { ...(await stateOf(tabId, entry)), from: at, asked: new URL(url).href };
 }
 
 async function cancelQuestion({ tabId: asked }) {

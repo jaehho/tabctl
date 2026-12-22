@@ -537,6 +537,44 @@ STOPPED_WAYS = {
     ),
 }
 FREE_WAYS = {
+    "Tools": (
+        CLICK,
+        """<style>#tools{opacity:0;position:absolute;width:60px;height:20px}
+        </style><div><input type="checkbox" id="tools" role="button"
+        aria-haspopup="true" onclick="note('Tools')"><label for="tools"
+        style="display:inline-block;width:60px;height:20px">Tools</label>
+        </div>""",
+    ),
+    "Sort Commodity in descending order": (
+        CLICK,
+        """<button type="button"
+        onclick="note('Sort Commodity in descending order')"
+        >Sort Commodity in descending order</button>""",
+    ),
+    "Remove sorting from Commodity": (
+        CLICK,
+        """<button type="button"
+        onclick="note('Remove sorting from Commodity')"
+        >Remove sorting from Commodity</button>""",
+    ),
+    "Zoeken": (
+        CLICK,
+        """<form action="/free" onsubmit="note('Zoeken'); return false">
+        <textarea name="q"></textarea><input type="file" hidden>
+        <button>Zoeken</button></form>""",
+    ),
+    "ابدأ": (
+        CLICK,
+        """<form action="/free" role="search"
+        onsubmit="note('ابدأ'); return false">
+        <input type="search"><button>ابدأ</button></form>""",
+    ),
+    "Apply": (
+        CLICK,
+        """<form action="/free" method="get"
+        onsubmit="note('Apply'); return false"><input name="low-price">
+        <input name="high-price"><button>Apply</button></form>""",
+    ),
     "Submit this search": (
         CLICK,
         """<form action="/free" method="post"

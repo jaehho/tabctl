@@ -308,8 +308,9 @@ globalThis.tabctlPage ??= (() => {
     return text || labels[0] || "";
   }
 
-  // The names that the page gives an element, apart from what is in it.
-  function givenNames(element) {
+  // The names that the page gives an element, apart from what is in it; with
+  // `seen`, without the type that stands in for a button's missing name.
+  function givenNames(element, { seen = false } = {}) {
     const root = element.getRootNode();
     const labelledBy = (element.getAttribute("aria-labelledby") ?? "")
       .split(/\s+/)
@@ -321,7 +322,9 @@ globalThis.tabctlPage ??= (() => {
       labelledBy,
       squash(element.getAttribute("aria-label")),
       squash([...(element.labels ?? [])].map((l) => l.innerText).join(" ")),
-      isButton ? squash(element.value) || element.alt || element.type : "",
+      isButton
+        ? squash(element.value) || element.alt || (seen ? "" : element.type)
+        : "",
       squash(element.getAttribute("alt")),
     ].filter(Boolean);
   }
@@ -443,8 +446,9 @@ globalThis.tabctlPage ??= (() => {
 
   function describe(element) {
     const role = roleOf(element);
+    const isRow = ["row", "listitem", "article"].includes(role);
     const name =
-      nameOf(element) || (role ? "" : contentName(element));
+      nameOf(element) || (role && !isRow ? "" : contentName(element));
     const kind = role || element.localName;
     // Shorter than in the page's text, since this is said outside it.
     return name
@@ -775,13 +779,18 @@ globalThis.tabctlPage ??= (() => {
   // How a name has to say it, by what bears the name.
   const PLACES =
     /(history|details?|status|list|page|settings|overview|orders|guide|faq|info|policy)$/i;
+  const NOUNS =
+    /^((remove )?(sort|filter)(?!.*(\band\b|&)).*|(order|purchase|transfer|publish|post|book)s? (date|history|number|id|total|type|count|price)|order (status|details?|overview|list)|(order|post) #\d+)$/i;
   // What a link that sends or buys says it does it with.
   const THINGS =
     "(it|(your |my |the |an? )?(order|message|payment|reply|e?mail|purchase|" +
     "booking|reservation|request|comment|review|bid))";
   const SAYS = {
-    // A button: anywhere in its name.
-    button: anyOf(word(`${DELETES}|${SENDS}`), new RegExp(KOREAN, "u")),
+    // A button: anywhere in its name, unless that names a column or a
+    // thing, such as "Sort by order date" or "Order #1042".
+    button: (name) =>
+      !NOUNS.test(asRead(name)) &&
+      anyOf(word(`${DELETES}|${SENDS}`), new RegExp(KOREAN, "u"))(name),
     // A long text that takes clicks: as its first word.
     text: anyOf(new RegExp(`^(${DELETES}|${SENDS})(?![\\p{L}\\p{N}])`, "iu")),
     // A link: "Order" may well order, "Order history" is a place to go,
@@ -886,7 +895,7 @@ globalThis.tabctlPage ??= (() => {
     }
     const { text, apart, labels } = wordsIn(element, { own: true });
     const names = [
-      ...givenNames(element),
+      ...givenNames(element, { seen: true }),
       squash(element.getAttribute("title")),
       text,
       apart,
@@ -905,21 +914,19 @@ globalThis.tabctlPage ??= (() => {
     }
     return names.filter(Boolean).some((name) => {
       // It leads nowhere: its script does what it is named for.
-      const scripted =
-        isPlainLink(element) &&
-        !isTitle &&
-        element.hasAttribute("onclick");
-      if (scripted) {
+      const isLink = isPlainLink(element);
+      if (isLink && !isTitle && element.hasAttribute("onclick")) {
         return SAYS.scripted(name);
       }
-      if (
-        isPlainLink(element) || (!control && !pressed.includes(element))) {
+      if (isLink || (!control && !pressed.includes(element))) {
         return isTitle ? SAYS.entry(name) : SAYS.link(name);
       }
       if (["option", "switch", "treeitem"].includes(role)) {
         return SAYS.entry(name);
       }
-      return control || name.length <= SHORT_NAME
+      // A card or a chat's entry may be a "button" by its role.
+      const isButton = ["button", "input"].includes(element.localName);
+      return isButton || name.length <= SHORT_NAME
         ? SAYS.button(name)
         : SAYS.text(name);
     });
@@ -937,18 +944,18 @@ globalThis.tabctlPage ??= (() => {
   // it in any way, whatever its markup says of GET, so every part of it has
   // to fit: the button that is pressed, the text fields and the rest.
   function isSearch(form, submitter) {
-    const fields = [...form.elements].filter(
-      (f) => !["hidden", "submit", "button", "image", "reset"].includes(f.type),
-    );
+    // A file that was chosen is an upload, which is ruled out below.
+    const SILENT = ["hidden", "submit", "button", "image", "reset", "file"];
+    const fields = [...form.elements].filter((f) => !SILENT.includes(f.type));
     const given = (name) =>
       submitter?.getAttribute(`form${name}`) ?? form.getAttribute(name) ?? "";
     const isPost = /^post$/i.test(given("method"));
     const isGet = /^get$/i.test(given("method"));
     const leads = !/^(#|javascript:|$)/i.test(given("action").trim());
     const marked = form.closest('[role="search"], search') !== null;
-    const isWriting = (f) => f.localName === "textarea";
+    const isWriting = (f) => f.localName === "textarea" && !looksUp(f);
     if (
-      [...form.elements].some((f) => f.type === "file" || isSecret(f)) ||
+      [...form.elements].some((f) => f.files?.length > 0 || isSecret(f)) ||
       form.querySelector("[contenteditable]:not([contenteditable=false])") ||
       ((!marked || isPost) && fields.some(isWriting))
     ) {
@@ -960,8 +967,10 @@ globalThis.tabctlPage ??= (() => {
     if (searches(says)) {
       return fields.length > 0;
     }
-    // "Add member" beside a field to look one up does more than search.
-    if (/\p{L}/u.test(says) && !GOES.test(says) && !isVague) {
+    // "Add member" beside a field to look one up does more than search. A
+    // form marked as a search has a button in any language.
+    const isKnown = GOES.test(says) || isVague || (marked && !isPost);
+    if (/\p{L}/u.test(says) && (!isKnown || SAYS.button(says)) && !isVague) {
       return false;
     }
     const isText = (f) => isTypedIn(f) || f.localName === "output";
@@ -977,7 +986,8 @@ globalThis.tabctlPage ??= (() => {
           : GOES.test(says) && (isGet || leads))
       );
     }
-    if (!typed.every((f) => looksUp(f) || (marked && !isPost))) {
+    const narrows = (f) => isGet && GOES.test(says) && isBound(f);
+    if (!typed.every((f) => looksUp(f) || narrows(f) || (marked && !isPost))) {
       return false;
     }
     if (isGet || (leads && !isPost)) {
@@ -990,11 +1000,16 @@ globalThis.tabctlPage ??= (() => {
       typed.some((f) => f.type === "search" || f.name === "q");
     return others.length === 0 && (isPlain || (!isPost && !isVague));
   }
+  // One end of a range in a filter, such as "low-price".
+  const isBound = (field) =>
+    /^((min|max|low|high|from|to|start|end)(imum)?( (price|date|year))?|(price|date|year) (min|max|low|high|from|to|start|end))$/i.test(
+      inWords(field.name || field.id).trim(),
+    );
   const VAGUE = /^(ok|submit|확인|enviar|envoyer|absenden|제출)[^\p{L}]*$/iu;
   const GOES =
-    /^(go|apply|show|view|next|prev(ious)?|more|(show|load) more|update|refresh|sort|reset|clear|anzeigen|los|weiter|zurück|mehr|ir|aplicar|ver|siguiente|anterior|seguinte|más|mais|voir|suivant|précédent|적용|보기|다음|이전)[^\p{L}]*$/iu;
+    /^(go|apply|show|view|explore|browse|next|prev(ious)?|more|(show|load) more|update|refresh|sort|reset|clear|anzeigen|los|weiter|zurück|mehr|ir|aplicar|ver|siguiente|anterior|seguinte|más|mais|voir|suivant|précédent|적용|보기|다음|이전)[^\p{L}]*$/iu;
   const SEARCHES =
-    /(?<!\p{L})(?:search|query|find|filter|keyword|look ?up|buscar|pesquis|procur|recherch|suche|suchb|suchw|filtr|검색|찾)/iu;
+    /(?<!\p{L})(?:search|query|find|filter|keyword|look ?up|buscar|pesquis|procur|recherch|suche|suchb|suchw|filtr|zoek|cerca|ricerca|szukaj|sök|søg|поиск|найти|искать|بحث|検索|搜索|搜尋|搜寻|검색|찾)/iu;
   // As the start of a word: not in "researcher" or "jquery".
   const searches = (name) => SEARCHES.test(inWords(name ?? ""));
 
@@ -1006,6 +1021,7 @@ globalThis.tabctlPage ??= (() => {
         isTypedIn(element) &&
         ([...names, nameOf(element)].some(searches) ||
           element.name === "q")) ||
+      (element.localName === "textarea" && element.name === "q") ||
       element.getAttribute("role") === "searchbox"
     );
   }
@@ -2016,7 +2032,16 @@ globalThis.tabctlPage ??= (() => {
 
   // The box of an element, or of what is in one that has none itself.
   function boxOf(element) {
-    if (getComputedStyle(element).display !== "contents") {
+    const { display } = getComputedStyle(element);
+    if (display === "inline") {
+      // The middle of a link that wraps may lie on another link.
+      const area = ({ width, height }) => width * height;
+      const lines = [...element.getClientRects()];
+      if (lines.length > 1) {
+        return lines.reduce((a, b) => (area(b) > area(a) ? b : a));
+      }
+    }
+    if (display !== "contents") {
       return element.getBoundingClientRect();
     }
     const range = element.ownerDocument.createRange();
@@ -2058,7 +2083,9 @@ globalThis.tabctlPage ??= (() => {
     const x = Math.min(box.left + box.width / 2, view.innerWidth - 1);
     const y = Math.min(box.top + box.height / 2, view.innerHeight - 1);
     const hit = deepElementAt(view, x, y);
-    if (hit && !contains(target, hit) && !contains(hit, target)) {
+    // An unseen checkbox may lie over the label that shows it.
+    const isIt = hit === element || (hit && contains(target, hit));
+    if (hit && !isIt && !contains(hit, target)) {
       return {
         covered: true,
         error:
@@ -2066,7 +2093,7 @@ globalThis.tabctlPage ??= (() => {
           `${describe(hit.closest("button, a[href], [role]") ?? hit)}: close or move that first`,
       };
     }
-    return { target: hit && contains(target, hit) ? hit : target, x, y };
+    return { target: isIt ? hit : target, x, y };
   }
 
   function press({ target, x, y }) {
