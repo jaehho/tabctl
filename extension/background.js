@@ -19,10 +19,19 @@ function connect() {
     console.warn("tabctl: host gone:", gone.error?.message ?? "closed");
     if (port === native) {
       port = null;
+      loseVault(); // agents.js
     }
     setTimeout(connect, retryMs);
     retryMs = Math.min(retryMs * 2, RETRY_MS.max);
   });
+}
+
+function tellHost(message) {
+  try {
+    port?.postMessage(message);
+  } catch (error) {
+    console.warn("tabctl: cannot tell the host:", error.message);
+  }
 }
 
 // Firefox reports a tab that open has just made at about:blank until
@@ -57,11 +66,7 @@ browser.tabs.onUpdated.addListener(
     if (url === undefined) {
       return;
     }
-    try {
-      port?.postMessage({ event: "url", tabId });
-    } catch (error) {
-      console.warn("tabctl: cannot tell the host:", error.message);
-    }
+    tellHost({ event: "url", tabId });
   },
   { properties: ["url", "status"] },
 );
@@ -93,21 +98,18 @@ async function receive(port, message) {
     retryMs = RETRY_MS.first;
     return;
   }
+  // The host's own words, not a request that it relays.
+  if (message.vault !== undefined || message.login !== undefined) {
+    heedVault(message); // agents.js
+    return;
+  }
   const { id, cmd, args } = message;
   try {
     const handler = Object.hasOwn(HANDLERS, cmd) ? HANDLERS[cmd] : null;
     if (!handler) {
       throw new Error(`unknown command: ${cmd}`);
     }
-    // An act may close the tab too.
-    const mayShow = !(cmd in PAGE_HANDLERS) || cmd === "page-act";
-    const over = mayShow ? noteCommand() : () => {}; // handover.js
-    let result = null;
-    try {
-      result = await handler(args ?? {});
-    } finally {
-      over();
-    }
+    const result = await handler(args ?? {});
     port.postMessage({ id, ok: true, result });
   } catch (error) {
     port.postMessage({ id, ok: false, error: String(error.message ?? error) });
@@ -122,7 +124,7 @@ const HANDLERS = {
   ungroup: ({ tabIds }) => browser.tabs.ungroup(tabIds).then(() => null),
   close: ({ tabIds }) => browser.tabs.remove(tabIds).then(() => null),
   "edit-group": editGroup,
-  ...PAGE_HANDLERS, // handover.js
+  ...PAGE_HANDLERS, // agents.js
 };
 
 // How long a oneAtATime call may hold up the next one: under the host's

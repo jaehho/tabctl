@@ -158,17 +158,6 @@ globalThis.tabctlPage ??= (() => {
     return URL.parse(given, link.baseURI)?.href ?? given;
   }
 
-  // The target that applies to a link or form with this one of its own.
-  function targetOf(element, target) {
-    const base = element.ownerDocument.querySelector("base[target]");
-    return (target || base?.target || "_self").toLowerCase();
-  }
-
-  // Whether what is opened in this target takes the place of the page.
-  const opensHere = (element, target) =>
-    ["_self", "_top", "_parent"].includes(targetOf(element, target)) &&
-    (element.ownerDocument === document || targetOf(element, target) !== "_self");
-
   // Whether what is opened in this target stays in the tab.
   function staysInTab(element, target) {
     const base = element.ownerDocument.querySelector("base[target]");
@@ -205,9 +194,6 @@ globalThis.tabctlPage ??= (() => {
   // For words of the page that are quoted in tabctl's own: without what
   // would end the quote or turn the rest around.
   const plain = (text) => text.replace(/[\p{Cc}\p{Cf}]/gu, "").replace(/"/g, "'");
-  // An address that a shell takes as it is between single quotes.
-  const inQuotes = (address) =>
-    address.replaceAll("'", "%27").replaceAll("\\", "%5C");
   const squash = (text) => (text ?? "").replace(/\s+/g, " ").trim();
 
   // What is shown in place of an element's children: a component's own
@@ -547,6 +533,53 @@ globalThis.tabctlPage ??= (() => {
     return states;
   }
 
+  const UNSEEN = "not visible on the page";
+
+  // Whether an element hides the text in it from the user, by one of the
+  // ways that can be told for sure; the text's colour is not among them,
+  // since what lies behind it may be a picture.
+  function hidesText(element, style) {
+    const { width, height } = element.getBoundingClientRect();
+    const isClipped =
+      width <= 1 && height <= 1 && style.overflow !== "visible" && width + height > 0;
+    const isTransparent =
+      /^rgba\(.*, 0\)$/.test(style.color) &&
+      !/^rgba\(.*, [^0]/.test(style.webkitTextFillColor);
+    // Text that shows a gradient is transparent itself.
+    const isCutOut = (e) => e && getComputedStyle(e).backgroundClip === "text";
+    return (
+      style.opacity === "0" ||
+      isClipped ||
+      parseFloat(style.fontSize) < 2 ||
+      (isTransparent && !isCutOut(element) && !isCutOut(outwards(element)))
+    );
+  }
+
+  // Whether an element lies where scrolling does not reach.
+  function isOutside(element) {
+    const { right, bottom, width } = element.getBoundingClientRect();
+    const view = element.ownerDocument.defaultView;
+    return (
+      width > 0 && (right + view.scrollX <= 0 || bottom + view.scrollY <= 0)
+    );
+  }
+
+  function withoutSecrets(lines) {
+    if (filled.length === 0) {
+      return lines;
+    }
+    const clean = (text) =>
+      filled.reduce((said, word) => said.replaceAll(word, "[secret]"), text);
+    return lines.map((line) => ({
+      ...line,
+      name: line.name && clean(line.name),
+      value: line.value && clean(line.value),
+      url: line.url && clean(line.url),
+      states: line.states?.map(clean),
+      options: line.options?.map(clean),
+    }));
+  }
+
   // Lines {depth, role, name, ref, value, url, states}, in page order.
   // With `controls`, only what an agent can act on, without indentation.
   function outline({ controls }) {
@@ -562,10 +595,10 @@ globalThis.tabctlPage ??= (() => {
     }
 
     // `named` is set inside an element that is named by its content, whose
-    // text has been said already.
-    function visitChildren(element, depth, named) {
+    // text has been said already, and `unseen` in one that hides its own.
+    function visitChildren(element, depth, named, unseen) {
       for (const child of shownIn(element)) {
-        visit(child, depth, named);
+        visit(child, depth, named, unseen);
       }
     }
 
@@ -574,7 +607,7 @@ globalThis.tabctlPage ??= (() => {
       const src = element.src ? URL.parse(element.src)?.origin : null;
       if (inner?.body) {
         lines.push({ depth, role: "iframe", name: nameOf(element) });
-        visitChildren(inner.body, depth + 1, false);
+        visitChildren(inner.body, depth + 1, false, false);
         flush(depth + 1);
       } else if (!controls) {
         const states = [`from ${src ?? "another site"}, not read`];
@@ -582,10 +615,11 @@ globalThis.tabctlPage ??= (() => {
       }
     }
 
-    function visit(node, depth, named) {
+    function visit(node, depth, named, unseen) {
       if (node.nodeType === Node.TEXT_NODE) {
         if (!named) {
-          text += node.data;
+          const isMarked = unseen && /\S/.test(node.data);
+          text += isMarked ? ` [${UNSEEN}: ${squash(node.data)}] ` : node.data;
         }
         return;
       }
@@ -605,10 +639,12 @@ globalThis.tabctlPage ??= (() => {
       if (style.visibility !== "visible") {
         // An element in a hidden one may be visible; its text is not.
         for (const child of node.children) {
-          visit(child, depth, named);
+          visit(child, depth, named, unseen);
         }
         return;
       }
+      const hides = unseen || hidesText(node, style);
+      const isUnseen = hides || isOutside(node);
       const role = roleOf(node);
       if (named && role === "img") {
         return;
@@ -632,7 +668,7 @@ globalThis.tabctlPage ??= (() => {
           flush(depth);
         }
         // A label's text is the name of its control, which says it.
-        visitChildren(node, depth, named || Boolean(node.control));
+        visitChildren(node, depth, named || Boolean(node.control), isUnseen);
         if (cell) {
           text += " | ";
         } else if (block) {
@@ -654,6 +690,10 @@ globalThis.tabctlPage ??= (() => {
         line.ref = refOf(node);
       }
       line.states = statesOf(node, role);
+      // A control is often unseen under a drawing that stands for it.
+      if (isUnseen && line.name && node.localName !== "input") {
+        line.states.push(UNSEEN);
+      }
       addDetails(line, node, role);
       if (!controls || control) {
         lines.push(line);
@@ -666,15 +706,15 @@ globalThis.tabctlPage ??= (() => {
       }
       const isSaid = content !== "" && line.name.includes(content);
       const said = named || (isSaid && (clickable ? WRAPPED : true));
-      visitChildren(node, controls ? depth : depth + 1, said);
+      visitChildren(node, controls ? depth : depth + 1, said, isUnseen);
       flush(depth + 1);
     }
 
     if (document.body) {
-      visit(document.body, 0, false);
+      visit(document.body, 0, false, false);
       flush(0);
     }
-    return lines;
+    return withoutSecrets(lines);
   }
 
   // Said already by the name of a part that takes clicks, but is no control
@@ -781,123 +821,6 @@ globalThis.tabctlPage ??= (() => {
     };
   }
 
-  // --- What waits for the user ---
-
-  // Words by which a control says that it sends, publishes, spends or
-  // deletes. This catches the plainly labelled ones, in the languages
-  // here, and nothing else.
-  const DELETES =
-    "delete|remove|erase|discard|trash|deactivate|unsubscribe|" +
-    "cancel (my|your|this|the|subscription|order|booking|plan|appointment|" +
-    "membership|reservation|account)|" +
-    "eliminar|apagar|excluir|remover|descartar|borrar|" +
-    "supprimer|effacer|löschen|entfernen";
-  const SENDS =
-    "send|submit|post|publish|tweet|share|invite|" +
-    "buy|purchase|order|pay|checkout|check out|subscribe|donate|transfer|" +
-    "withdraw|bid|book|reserve|confirm|approve|merge|" +
-    "enviar|publicar|partilhar|compartilhar|compartir|comprar|" +
-    "encomendar|pagar|assinar|doar|transferir|reservar|confirmar|pedir|" +
-    "envoyer|publier|partager|acheter|commander|payer|réserver|" +
-    "confirmer|senden|absenden|veröffentlichen|teilen|kaufen|" +
-    "bestellen|bezahlen|buchen|bestätigen";
-  const word = (words) =>
-    new RegExp(`(?<![\\p{L}\\p{N}])(${words})(?![\\p{L}\\p{N}])`, "iu");
-  // Korean joins endings to a word, so these match anywhere.
-  const KOREAN =
-    "보내기|전송|게시|올리기|공유|초대|구매|주문|결제|구독|송금|예약|확정|승인|" +
-    "삭제|제거|탈퇴";
-  const SHORT_NAME = 40;
-  // Without what nobody sees, such as a soft hyphen inside a word.
-  const asRead = (name) => name.normalize("NFC").replace(/\p{Cf}/gu, "");
-  const anyOf =
-    (...patterns) =>
-    (name) =>
-      patterns.some((p) => p.test(asRead(name)));
-  // How a name has to say it, by what bears the name.
-  const PLACES =
-    /(history|details?|status|list|page|settings|overview|orders|guide|faq|info|policy)$/i;
-  // Nothing of the user's goes with a filter.
-  const UNSORTS = /^(activate to )?remove (?=(sort|filter)(s|ing)?\b)/i;
-  // Parts of a name in which such a word is a noun: "Sort by order date",
-  // "Order #1042".
-  const NOUNS = new RegExp(
-    "^(sort|filter|group) by \\p{L}+$|\\bcheck[- ]?in\\b.*\\bcheck[- ]?out\\b|(ascending|descending|sort) order\\b|" +
-      "\\b(order|purchase|publish|post|share)s? (date|history|number|id|" +
-      "total|type|count|price)\\b|\\border (status|details?|overview|list)\\b|" +
-      "^(order|post) #\\d+$",
-    "giu",
-  );
-  // What a link that sends or buys says it does it with.
-  const THINGS =
-    "(it|(your |my |the |an? )?(order|message|payment|reply|e?mail|purchase|" +
-    "booking|reservation|request|comment|review|bid|item|money|invoice|" +
-    "invitation|application|appointment|changes))";
-  const SURELY = "((yes|permanently|(agree|accept) (and|&)),? )*";
-  const SAYS = {
-    // A button: anywhere in its name.
-    button: (name) => {
-      const verbs = asRead(name).replace(NOUNS, " ");
-      return anyOf(word(`${DELETES}|${SENDS}`), new RegExp(KOREAN, "u"))(verbs);
-    },
-    // "Continue and pay", "Click here to buy".
-    further: anyOf(word(`(and|&|to) (${DELETES}|${SENDS})`)),
-    deletes: anyOf(word(DELETES), /삭제|제거|탈퇴/u),
-    // A long text that takes clicks: as its first word.
-    text: anyOf(new RegExp(`^${SURELY}(${DELETES}|${SENDS})(?![\\p{L}\\p{N}])`, "iu")),
-    // A link: "Order" may well order, "Order history" is a place to go,
-    // and "Remove the old parser from the docs" is a title.
-    link: anyOf(
-      new RegExp(
-        `^${SURELY}(${SENDS}|place|complete)( ${THINGS})?` +
-          `( (and|&) (${SENDS})( ${THINGS})?)?( now)?$`,
-        "iu",
-      ),
-      new RegExp(`^((yes|permanently),? )+(${DELETES}|${SENDS})\\b`, "iu"),
-      new RegExp(
-        `^(${DELETES}) .*\\bfrom (my |your |the )?` +
-          "(basket|cart|bag|(wish ?)?list|favou?rites)$",
-        "iu",
-      ),
-      new RegExp(`^(${SENDS}) [€$£₩]? ?\\d`, "iu"),
-      new RegExp(
-        "^(unsubscribe|cancel (my|your|this|these)|" +
-          `(${DELETES}) (this|these|your|my|it|all|(the )?selected))\\b`,
-        "iu",
-      ),
-      new RegExp(`^(${DELETES})(?![\\p{L}\\p{N}])(\\s+\\S+){0,2}$`, "iu"),
-      new RegExp(`^(${SENDS})( now)?$`, "iu"),
-      new RegExp(`^(${KOREAN})(하기)?$`, "u"),
-    ),
-    // A link whose script does what it is named for, or goes there.
-    scripted: (name) =>
-      !PLACES.test(name) &&
-      (SAYS.link(name) || word(`^(yes,? )?(${DELETES}|${SENDS}|place)`).test(name)),
-    // An entry in a list, which may be any word: nothing but that.
-    entry: anyOf(
-      new RegExp(`^(${DELETES}|${SENDS})( now)?$`, "iu"),
-      new RegExp(`^(${KOREAN})(하기)?$`, "u"),
-    ),
-  };
-  // Controls that a click only fills in, chooses in or ticks.
-  const SETS = new Set([
-    "checkbox",
-    "combobox",
-    "listbox",
-    "menuitemcheckbox",
-    "menuitemradio",
-    "radio",
-    "searchbox",
-    "slider",
-    "spinbutton",
-    "textbox",
-  ]);
-  // A button that leaves a form or dialog as it was.
-  const LEAVES =
-    /^(cancel|close|dismiss|back|no|no,? thanks|not now|later|[x×✕✖]|cancelar|fechar|cerrar|annuler|fermer|abbrechen|schließen|취소|닫기)$/i;
-  // A name that a search form's button often keeps from the browser.
-  const ONLY_SUBMITS = /^(submit|enviar|envoyer|absenden|제출)$/i;
-
   // element and everything a click on it reaches, outwards, through the
   // shadow roots and slots that a page's own components are made of.
   function reachedFrom(element) {
@@ -913,123 +836,10 @@ globalThis.tabctlPage ??= (() => {
     return reached;
   }
 
-  // Links whose markup says that a script handles them: Rails, Turbo, htmx.
-  const SCRIPTED =
-    "[onclick], [data-method], [data-remote], [data-confirm], " +
-    "[data-turbo-method], [data-turbo-confirm], [hx-delete], [hx-post]";
-
-  // Whether a link only leads somewhere. One to the page it is on is a
-  // button in all but name; "#/orders" is how some sites name a page.
-  function isPlainLink(element) {
-    const here = element.ownerDocument.URL.split("#")[0];
-    return (
-      addressOf(element) !== `${here}#` &&
-      element.matches(":any-link") &&
-      roleOf(element) !== "button" &&
-      /^https?:/.test(addressOf(element)) &&
-      !/^([?]?$|#(?!\/.))/.test(element.getAttribute("href") ?? "none")
-    );
-  }
-
-  // Whether a click on this only opens something: a menu, an answer, a tab.
-  function onlyOpens(element, role) {
-    return (
-      element.localName === "summary" ||
-      role === "tab" ||
-      element.hasAttribute("aria-expanded") ||
-      !["false", null].includes(element.getAttribute("aria-haspopup"))
-    );
-  }
-
   // What a click that lands on the first of `reached` presses: the
   // innermost thing there that takes clicks.
   function pressedIn(reached) {
     return reached.find((e) => isControl(e) || isClickable(e));
-  }
-
-  // How many blocks in an element have words of their own. A button has one,
-  // however deep its markup puts it; a card has a title and more.
-  function blocksIn(element) {
-    const BLOCKS = "p, div, li, td, time, h1, h2, h3, h4, h5, h6";
-    const blocks = new Set();
-    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-    while (walker.nextNode()) {
-      if (/\p{L}/u.test(walker.currentNode.data)) {
-        const block = walker.currentNode.parentElement.closest(BLOCKS);
-        blocks.add(block && element.contains(block) ? block : element);
-      }
-    }
-    return blocks.size;
-  }
-
-  // Whether an element says by its name that it sends, spends or deletes.
-  // One that is only around what is `pressed` counts for what it says
-  // itself: a menu or a card may hold a "Delete" beside its "Open".
-  function isNamedToAct(element, pressed) {
-    const role = roleOf(element);
-    const control = isControl(element);
-    const inEditor = element.isContentEditable && !isEditingHost(element);
-    if (
-      SETS.has(role) ||
-      (isTypedIn(element) && !inEditor) ||
-      onlyOpens(element, role) ||
-      (!pressed.includes(element) &&
-        !control &&
-        (role || !isClickable(element)))
-    ) {
-      return false;
-    }
-    const { text, apart, labels } = wordsIn(element, { own: true });
-    const names = [
-      ...givenNames(element, { seen: true }),
-      squash(element.getAttribute("title")),
-      text,
-      apart,
-      ...labels,
-    ].map((name) => (name ?? "").replace(UNSORTS, ""));
-    // A cart's "×" is labelled "Remove Beanie with Logo from cart". A title
-    // like that is what the link shows.
-    const deletes = new RegExp(`^(${DELETES})(?![\\p{L}\\p{N}])`, "iu");
-    const heading = element.closest("h1, h2, h3, h4, h5, h6, [role=heading]");
-    const isTitle =
-      heading !== null &&
-      !/[\p{L}\p{N}]/u.test(
-        heading.textContent.replace(element.textContent, ""),
-      );
-    if (
-      isPlainLink(element) &&
-      !isTitle &&
-      names.some((n) => deletes.test(asRead(n)) && !contentName(element).includes(n))
-    ) {
-      return true;
-    }
-    return names.filter(Boolean).some((name) => {
-      // It leads nowhere: its script does what it is named for.
-      const isLink = isPlainLink(element);
-      if (isLink && !isTitle && element.matches(SCRIPTED)) {
-        return SAYS.scripted(name);
-      }
-      if (isLink || (!control && !pressed.includes(element))) {
-        return isTitle ? SAYS.entry(name) : SAYS.link(name);
-      }
-      if (["option", "switch", "treeitem"].includes(role)) {
-        return SAYS.entry(name);
-      }
-      // A card or a chat's entry may be a "button" by its role.
-      const isCard = blocksIn(element) > 1;
-      const isButton =
-        ["button", "input"].includes(element.localName) || (control && !isCard);
-      if (isButton || (name.length <= SHORT_NAME && name.split(" ").length < 4)) {
-        return SAYS.button(name);
-      }
-      // "Your order has shipped" is a line of text that takes clicks.
-      const isShort = name.length <= SHORT_NAME;
-      return (
-        SAYS.text(name) ||
-        (isShort &&
-          (SAYS.deletes(name) || SAYS.link(name) || SAYS.further(name)))
-      );
-    });
   }
 
   function isSubmitter(element) {
@@ -1040,276 +850,6 @@ globalThis.tabctlPage ??= (() => {
     );
   }
 
-  // Whether submitting a form only looks something up. Its script may send
-  // it in any way, whatever its markup says of GET, so every part of it has
-  // to fit: the button that is pressed, the text fields and the rest.
-  function isSearch(form, submitter) {
-    // A file that was chosen is an upload, which is ruled out below.
-    const SILENT = ["hidden", "submit", "button", "image", "reset", "file"];
-    const fields = [...form.elements].filter((f) => !SILENT.includes(f.type));
-    const given = (name) =>
-      submitter?.getAttribute(`form${name}`) ?? form.getAttribute(name) ?? "";
-    const isPost = /^post$/i.test(given("method"));
-    const isGet = /^get$/i.test(given("method"));
-    const leads = !/^(#|javascript:|$)/i.test(given("action").trim());
-    const marked = form.closest('[role="search"], search') !== null;
-    const isWriting = (f) => f.localName === "textarea" && !looksUp(f);
-    if (
-      [...form.elements].some((f) => f.files?.length > 0 || isSecret(f)) ||
-      form.querySelector("[contenteditable]:not([contenteditable=false])") ||
-      ((!marked || isPost) && fields.some(isWriting))
-    ) {
-      return false;
-    }
-    const button = submitter ?? [...form.elements].find(isSubmitter);
-    const says = button ? nameOf(button) || contentName(button) : "";
-    const isVague = VAGUE.test(says);
-    const isText = (f) => isTypedIn(f) || f.localName === "output";
-    const typed = fields.filter(isText);
-    const asks = searches(says) && !isVague && !MAKES.test(says);
-    // One address alone may be where to look for a shop.
-    const isLead =
-      typed.some(isContact) ||
-      (typed.length > 1 &&
-        typed.some((f) => ADDRESSES.test(inWords(f.name || nameOf(f)))));
-    if (asks && !isPost && (isGet || !isLead)) {
-      return fields.length > 0 && !SAYS.deletes(says);
-    }
-    // Forums and catalogues post their searches, with lists and more beside.
-    const isPlainly = submitter
-      ? ONLY_SEARCHES.test(says) && !isLead
-      : !button && fields.length === 1 && looksUp(fields[0]);
-    if (isPost && isPlainly && typed.length > 0) {
-      return true;
-    }
-    // A script that posts a form names no button. In ASP.NET one form is
-    // around the whole page, with a search in its header.
-    if (isPost && !submitter) {
-      return false;
-    }
-    // "Add member" beside a field to look one up does more than search. A
-    // form marked as a search has a button in any language.
-    const isKnown =
-      asks ||
-      GOES.test(says) ||
-      (isGet && /^update$/i.test(says)) || (marked && !isPost);
-    const acts = asks ? SAYS.deletes(says) : SAYS.button(says);
-    if (/\p{L}/u.test(says) && (!isKnown || acts) && !isVague) {
-      return false;
-    }
-    const others = fields.filter(
-      (f) => !isText(f) && f.localName !== "fieldset",
-    );
-    if (typed.length === 0) {
-      return (
-        !isPost &&
-        (others.length > 0
-          ? isGet || (leads && !isVague)
-          : GOES.test(says) && (isGet || leads))
-      );
-    }
-    const narrows = (f) => isGet && GOES.test(says) && isBound(f);
-    if (!typed.every((f) => looksUp(f) || narrows(f) || (marked && !isPost))) {
-      return false;
-    }
-    if (isGet || (leads && !isPost)) {
-      return isGet || others.length === 0 || !isVague;
-    }
-    // Posted, or sent by its script: "Search people" may pick someone.
-    const isPlain =
-      asks ||
-      marked ||
-      searches(given("action")) ||
-      typed.some((f) => f.type === "search" || f.name === "q");
-    // A list beside the field may narrow the search.
-    const isList = others.every((f) => f.localName === "select");
-    return (
-      (others.length === 0 && (isPlain || (!isPost && !isVague))) ||
-      (isList && isPlain && !isPost && !isVague)
-    );
-  }
-  // One end of a range in a filter, such as "low-price".
-  const isBound = (field) =>
-    /^((min|max|low|high|from|to|start|end)(imum)?( (price|date|year))?|(price|date|year) (min|max|low|high|from|to|start|end))$/i.test(
-      inWords(field.name || field.id).trim(),
-    );
-  // "Save search" and "Add keyword" make something.
-  const MAKES = /^(save|create|add|new|edit)\b/i;
-  const ONLY_SEARCHES =
-    /^(search|find|buscar|pesquisar|procurar|rechercher|suchen?|zoeken|cerca|검색|찾기|検索|搜索)[^\p{L}]*$/iu;
-  const isContact = (field) =>
-    ["email", "tel"].includes(field.type) ||
-    [field.name, field.id, nameOf(field)].some((name) =>
-      CONTACTS.test(inWords(name ?? "")),
-    );
-  const CONTACTS =
-    /(?<!\p{L})(e ?mail|mail|phone|mobile|tel|telefone?|teléfono|téléphone|handy|móvil|celular|correo|courriel)(?!\p{L})|이메일|연락처|전화|휴대폰/iu;
-  const ADDRESSES =
-    /(?<!\p{L})(address|adresse?|endereço|dirección)(?!\p{L})|주소/iu;
-  const VAGUE = /^(ok|submit|submit query|확인|enviar|envoyer|absenden|제출)[^\p{L}]*$/iu;
-  const GOES =
-    /^(go|apply|show|view|explore|browse|next|prev(ious)?|more|(show|load) more|refresh|sort|reset|clear|anzeigen|los|weiter|zurück|mehr|ir|aplicar|ver|siguiente|anterior|seguinte|más|mais|voir|suivant|précédent|적용|보기|다음|이전)[^\p{L}]*$/iu;
-  const SEARCHES =
-    /(?<!\p{L})(?:search|find|filter|keyword|look ?up|buscar|pesquis|procur(?:ar|a|e)(?!\p{L})|recherch|suche|suchb|suchw|filtr|zoek|cerca|ricerca|szukaj|sök|søg|поиск|найти|искать|بحث|検索|搜索|搜尋|搜寻|검색|찾)/iu;
-  // As the start of a word: not in "researcher" or "jquery".
-  const searches = (name) => SEARCHES.test(inWords(name ?? ""));
-  // The page's author calls a search "query"; to a visitor it is a question.
-  const isQuery = (name) => /(?<!\p{L})query/iu.test(inWords(name ?? ""));
-
-  function looksUp(element) {
-    const names = [element.name, element.id, element.placeholder];
-    return (
-      element.type === "search" ||
-      (element.localName === "input" &&
-        isTypedIn(element) &&
-        ([...names, nameOf(element)].some(
-          // "How did you find us?" is no search.
-          (name) => searches(name) && !/\?$/.test(name),
-        ) ||
-          [element.name, element.id].some(isQuery) ||
-          element.name === "q")) ||
-      (element.localName === "textarea" && element.name === "q") ||
-      element.getAttribute("role") === "searchbox"
-    );
-  }
-
-  const isSearchField = (element) =>
-    looksUp(element) || element.closest('[role="search"], search') !== null;
-
-  // The address a form goes to, less what its fields take the place of.
-  function addressSent({ origin, pathname, search }, isPost) {
-    return origin + pathname + (isPost ? search : "");
-  }
-
-  // What submitting form by submitter needs: null when nothing, {error}
-  // when it cannot be done here, else {form, address, place, clause, why},
-  // where place and clause tell the user where the form goes.
-  function judgeSubmit(form, submitter) {
-    const given = (name) =>
-      submitter?.getAttribute(`form${name}`) ?? form.getAttribute(name) ?? "";
-    const { URL: here } = form.ownerDocument;
-    const itself = /^https?:/.test(here) ? here : form.baseURI;
-    const to = URL.parse(given("action") || itself, form.baseURI);
-    const method = given("method").toLowerCase();
-    const describeSubmit = (address, place, why) => ({
-      form,
-      address,
-      to: to?.href,
-      method,
-      place,
-      clause: `, which submits a form to ${place}`,
-      why,
-    });
-    if (method === "dialog") {
-      // It goes nowhere, but its script may send what is filled in.
-      const filled = [...form.elements].some(
-        (e) => !isPressed(e) && !["fieldset", "output"].includes(e.localName),
-      );
-      const leaves = submitter && LEAVES.test(nameOf(submitter));
-      return filled && !leaves
-        ? describeSubmit(null, "this page", "it submits a form")
-        : null;
-    }
-    if (!staysInTab(form, given("target"))) {
-      return {
-        error:
-          "the form opens a new tab, which tabctl cannot watch over: the " +
-          "user has to submit it",
-      };
-    }
-    const scripted = to?.protocol === "javascript:";
-    const address = scripted || !to ? null : addressSent(to, method === "post");
-    const place = !address
-      ? "this page"
-      : address.startsWith(`${location.origin}/`)
-        ? address.slice(location.origin.length)
-        : address;
-    if (isSearch(form, submitter)) {
-      return null;
-    }
-    return describeSubmit(address, place, "it submits a form");
-  }
-
-  // "Submit search" says no more than "Search" does.
-  const onlySubmits = (button) =>
-    [nameOf(button), button.title, contentName(button)].every(
-      (name) => ONLY_SUBMITS.test(name) || !SAYS.button(name.replace(/\bsubmit\b/i, "")),
-    );
-
-  const NAMED = "its name says that it sends, publishes, spends or deletes";
-
-  // The browser does not submit a form with such a field.
-  function missingIn(submitter) {
-    const { form } = submitter;
-    const field =
-      !form.noValidate &&
-      !submitter.formNoValidate &&
-      [...form.elements].find((e) => e.willValidate && !e.validity.valid);
-    return field
-      ? {
-          error:
-            `${describe(field)} is not filled in as the page wants it: ` +
-            `"${cut(plain(squash(field.validationMessage)), SAID_LIMIT)}"`,
-        }
-      : null;
-  }
-
-  // What a click aimed at an element that lands on `hit` needs: {error},
-  // or {form, clause, why}, with why null when it needs nothing.
-  function judgeClick(aimedAt, hit) {
-    const reached = reachedFrom(hit);
-    const submitter = reached.find(isSubmitter);
-    const submit =
-      submitter && judgeSubmit(submitter.form, submitter);
-    if (submit) {
-      return missingIn(submitter) ?? submit;
-    }
-    const pressed = [aimedAt, pressedIn(reached)];
-    // A word that stands alone where the click lands may well be a button,
-    // though nothing in the page says so.
-    // One that is only marked in a longer text, as a searched word is, says
-    // no more than the text does.
-    const isMarked = (e) => ["mark", "em", "b", "strong"].includes(e.localName);
-    const under = reached.slice(0, Math.max(reached.indexOf(aimedAt), 0));
-    const word = under.some(
-      (e) =>
-        !isControl(e) &&
-        !isMarked(e) &&
-        !SETS.has(roleOf(aimedAt)) &&
-        SAYS.entry(contentName(e)),
-    );
-    const named = [aimedAt, ...reached].some(
-      (e) =>
-        isNamedToAct(e, pressed) &&
-        !(e === submitter && onlySubmits(e)),
-    );
-    return { form: null, clause: "", why: named || word ? NAMED : null };
-  }
-
-  const OFTEN_SENDS = "Enter in a text field often sends it";
-
-  // The same for Enter in a text field.
-  function judgeEnter(field) {
-    const { form } = field;
-    if (field.localName === "input" && form) {
-      const button = defaultButton(form);
-      const verdict = button
-        ? judgeClick(button, button)
-        : (judgeSubmit(form, null) ?? { clause: "", why: null });
-      const isPost = /^post$/i.test(form.getAttribute("method"));
-      return verdict.why || verdict.error || !isPost || isSearchField(field)
-        ? verdict
-        : { form, clause: "", why: OFTEN_SENDS };
-    }
-    return {
-      form: null,
-      clause: "",
-      why: isSearchField(field) ? null : OFTEN_SENDS,
-    };
-  }
-
-  // The button that Enter in one of form's fields presses. form.elements
-  // leaves out those that are pictures.
   function defaultButton(form) {
     return (
       [...form.getRootNode().querySelectorAll("button, input")].find(
@@ -1338,6 +878,7 @@ globalThis.tabctlPage ??= (() => {
 
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const NOTICE_MS = 400;
+  const LOOK_MS = 150;
 
   // Does `action`, then says whether anything on the page changed soon
   // after.
@@ -1374,14 +915,14 @@ globalThis.tabctlPage ??= (() => {
         attributes: true,
       });
     }
-    action();
+    await action();
     await pause(NOTICE_MS);
     observer.disconnect();
     return changed || document.URL !== url || look() !== before;
   }
 
-  // Where a submit and a navigation can be heard: a submit only inside the
-  // component it happens in, both only inside the frame.
+  // The windows of the frames in root and the shadow roots of its
+  // components, however deep.
   const FRAMES = ["iframe", "frame", "object", "embed"];
 
   function placesIn(root) {
@@ -1397,715 +938,6 @@ globalThis.tabctlPage ??= (() => {
       }
     }
     return places;
-  }
-
-  // What watches over the last action: {end, acting, attending, passed,
-  // stopped}. It stops what the judges above cannot foresee, by the events
-  // with which Firefox announces every submit and every load that a page
-  // starts, whatever started it. It stays until the next action, the
-  // user's own click or key in the page, or take-back, because a page may
-  // well take a while.
-  let guard = null;
-  // The submit that was stopped last and that the user is asked about:
-  // {id, held, form, submitter, taken, data, controls}. `taken` is what form.submit() was
-  // about to send, which runs no handler; null when the page is to submit
-  // the form itself once more, and `data` tells whether it is the same.
-  let stoppedSubmit = null;
-  let lastSubmitId = 0;
-  // Firefox's dom.user_activation.transient.timeout.
-  const AT_WORK_MS = 5000;
-  // Forms that tabctl sends in place of the page's, and the one whose data
-  // is being looked at, not sent.
-  const copies = new WeakSet();
-  let gathering = false;
-
-  // Whether the user has just clicked or typed in the page, in any frame of
-  // it. Scripted clicks do not count for Firefox either.
-  const isUserAtWork = () => navigator.userActivation?.isActive === true;
-
-  const asData = (entries) =>
-    JSON.stringify(
-      [...entries].map(([name, value]) => [
-        name,
-        typeof value === "string"
-          ? value
-          : [value.name, value.size, value.lastModified],
-      ]),
-    );
-
-  function gather(form, submitter) {
-    gathering = true;
-    try {
-      return asData(new FormData(form, submitter));
-    } finally {
-      gathering = false;
-    }
-  }
-
-  // Sends what a form was about to send, from a form of tabctl's own, in a
-  // component whose inside the page neither sees nor hears.
-  function sendCopy({ view, entries, attributes }) {
-    const doc = view.document;
-    const host = doc.createElement("div");
-    host.hidden = true;
-    const copy = doc.createElement("form");
-    for (const [name, value] of Object.entries(attributes)) {
-      copy.setAttribute(name, value);
-    }
-    for (const [name, value] of entries) {
-      const input = doc.createElement("input");
-      input.name = name;
-      if (typeof value === "string") {
-        input.type = "hidden";
-        input.value = value;
-      } else {
-        const files = new DataTransfer();
-        files.items.add(value);
-        input.type = "file";
-        input.files = files.files;
-      }
-      copy.append(input);
-    }
-    copies.add(copy);
-    host.attachShadow({ mode: "closed" }).append(copy);
-    (doc.body ?? doc.documentElement).append(host);
-    HTMLFormElement.prototype.submit.call(copy);
-    setTimeout(() => host.remove(), NOTICE_MS * 2);
-    return copy;
-  }
-
-  function release() {
-    guard?.end.abort();
-    guard = null;
-  }
-
-  // `said` describes the action on element, and `form` is the one it is
-  // foreseen to submit. `approved` is what the user has allowed, in the
-  // words of `said` and the submit's clause; it lets one submit pass.
-  function watchOver(
-    element,
-    { said, form: foreseen = null, approved, brief = false },
-  ) {
-    release();
-    const end = new AbortController();
-    const { signal } = end;
-    const state = {
-      end,
-      acting: false,
-      attending: true,
-      byHand: false,
-      touched: false,
-      passed: null,
-      stopped: null,
-      lookAgain,
-    };
-    guard = state;
-    // What to do about a form whose submit has been sent to the top page to
-    // be stopped there: {what}, or {taken} to send that in its place.
-    const caught = new WeakMap();
-    // Forms that the user submits.
-    const theirs = new WeakSet();
-    // From before the action, so it says nothing of what comes after.
-    const heedAfter = isUserAtWork() ? Date.now() + AT_WORK_MS : 0;
-
-    const isUsersOwn = () =>
-      state.byHand ||
-      (!state.attending && Date.now() > heedAfter && isUserAtWork());
-
-    function stop(event, what) {
-      event?.preventDefault();
-      event?.stopImmediatePropagation();
-      if (state.stopped) {
-        return;
-      }
-      state.stopped = what;
-      if (what.waiting) {
-        stoppedSubmit = what.waiting;
-      }
-      if (!state.attending || state.touched) {
-        const { note } = noteOf(what);
-        browser.runtime.sendMessage({ what: "stopped", note }).catch(() => {});
-      }
-    }
-
-    // What stands against submitting form, null when nothing does.
-    function objection(form, submitter, taken = null) {
-      const verdict = judgeSubmit(form, submitter);
-      if (!verdict) {
-        return null;
-      }
-      if (verdict.error) {
-        return { error: verdict.error };
-      }
-      const { passed } = state;
-      if (passed) {
-        // A form may be checked first and then submitted again.
-        const same = passed.form === form && passed.address === verdict.address;
-        return same && !passed.gone ? null : { submits: verdict.place };
-      }
-      // A submit counts as the action's own only when it surely is: an
-      // earlier action may have left the page with one still to come.
-      const own =
-        state.acting ||
-        form === foreseen ||
-        form === element.form ||
-        reachedFrom(element).includes(form);
-      const named =
-        form === foreseen
-          ? approved === said + verdict.clause
-          : own &&
-            approved === said &&
-            (verdict.address ?? "").startsWith(`${location.origin}/`);
-      if (named) {
-        state.passed = { form, address: verdict.address, gone: false };
-        return null;
-      }
-      if (!own || !state.attending) {
-        return { submits: verdict.place };
-      }
-      const held = `submit a form to ${verdict.place}`;
-      const submit = ++lastSubmitId;
-      const data = taken ? null : gather(form, submitter);
-      return {
-        held,
-        why: `${verdict.why}, and the page's script does it on: ${said}`,
-        submit,
-        waiting: {
-          id: submit,
-          held,
-          form,
-          submitter,
-          taken,
-          data,
-          controls: [...form.elements],
-        },
-      };
-    }
-
-    let submitting = null;
-    // What a form was last seen to gather: {form, formData, to}. A load is
-    // announced without its form when a script has just taken the form or
-    // its button out of the page again.
-    let gathered = null;
-
-    function formBehind({ sourceElement: source, formData, destination }) {
-      if (source?.localName === "form") {
-        return source;
-      }
-      if (source && isSubmitter(source)) {
-        return source.form;
-      }
-      if (!gathered || source?.isConnected) {
-        return null;
-      }
-      const isSame = formData
-        ? asData(formData) === asData(gathered.formData)
-        : gathered.method !== "post" &&
-          destination.url.split(/[?#]/)[0] === gathered.to?.split(/[?#]/)[0] &&
-          URL.parse(destination.url)?.search.slice(1) ===
-            String(
-              new URLSearchParams(
-                [...gathered.formData].map(([name, value]) => [
-                  name,
-                  value.name ?? value,
-                ]),
-              ),
-            );
-      return isSame ? gathered.form : null;
-    }
-
-    function onSubmit(event) {
-      const { target: form, submitter } = event;
-      if (isUsersOwn()) {
-        theirs.add(form);
-        return;
-      }
-      const what = objection(form, submitter);
-      if (what) {
-        stop(event, what);
-        return;
-      }
-      submitting = { form, submitter };
-      setTimeout(() => {
-        submitting = null;
-      });
-    }
-
-    // Every submit gathers the form's data first, form.submit() too, which
-    // is announced in no other way when it goes to a frame or a new tab.
-    // The form's target is read after that. So one that may not go is sent
-    // to the top page, where onNavigate stops it; a mere new FormData(form)
-    // sends nothing and shows by that. One that the user has allowed and
-    // that goes to a frame is stopped as well, and a copy goes in its place,
-    // since its page could still change it.
-    function onFormData(event) {
-      const form = event.target;
-      if (gathering || copies.has(form)) {
-        return;
-      }
-      const { formData } = event;
-      const submitter = submitting?.form === form ? submitting.submitter : null;
-      const verdict = judgeSubmit(form, submitter);
-      const { to, method } = verdict ?? {};
-      gathered = { form, formData, to, method };
-      if (isUsersOwn()) {
-        theirs.add(form);
-        return;
-      }
-      const target =
-        submitter?.getAttribute("formtarget") ?? form.getAttribute("target");
-      const taken = {
-        view: form.ownerDocument.defaultView,
-        entries: [],
-        attributes: {
-          action: verdict?.to ?? "",
-          method: verdict?.method ?? "",
-          enctype: submitter?.getAttribute("formenctype") ?? form.enctype,
-          "accept-charset": form.acceptCharset,
-          target: target ?? "",
-        },
-      };
-      queueMicrotask(() => {
-        // The page's own listeners have added theirs by now.
-        taken.entries = [...formData];
-      });
-      const what = objection(form, submitter, taken);
-      if (!what && state.passed?.form !== form) {
-        return;
-      }
-      // One that has been allowed and goes to this page keeps its target:
-      // onNavigate sees where it goes.
-      const asIs = !what && opensHere(form, target);
-      const bearers = [
-        [form, "target", asIs ? form.getAttribute("target") : "_top"],
-        [form, "action", form.getAttribute("action")],
-      ];
-      if (submitter?.hasAttribute("formtarget")) {
-        bearers.push([submitter, "formtarget", asIs ? target : "_top"]);
-      }
-      const put = (bearer, name, value) => {
-        if (value === null) {
-          bearer.removeAttribute(name);
-        } else if (bearer.getAttribute(name) !== value) {
-          bearer.setAttribute(name, value);
-        }
-      };
-      const owns = bearers.map(([bearer, name]) => bearer.getAttribute(name));
-      const pin = () => bearers.forEach((each) => put(...each));
-      pin();
-      // Listeners of the page's that come after this one could change it
-      // back, so it is done again behind the last of them.
-      const root = form.getRootNode();
-      for (const place of [form, root, root.defaultView].filter(Boolean)) {
-        place.addEventListener("formdata", pin, { once: true });
-      }
-      queueMicrotask(() => {
-        bearers.forEach(([bearer, name, value], i) => {
-          // The page may have put its own back by itself.
-          if (bearer.getAttribute(name) === value) {
-            put(bearer, name, owns[i]);
-          }
-        });
-      });
-      if (asIs) {
-        return;
-      }
-      caught.set(form, what ? { what } : { taken });
-    }
-
-    function onNavigate(event, inFrame) {
-      const { url, sameDocument } = event.destination;
-      const to = URL.parse(url);
-      const source = event.sourceElement;
-      if (
-        event.userInitiated ||
-        sameDocument ||
-        !/^https?:$/.test(to?.protocol) ||
-        // What a page loads into its frames by itself is its own content.
-        (inFrame && !source && !event.formData)
-      ) {
-        return;
-      }
-      const submitter = source && isSubmitter(source) ? source : null;
-      const form = formBehind(event);
-      if (form ? theirs.delete(form) || copies.has(form) : isUsersOwn()) {
-        return;
-      }
-      if (form) {
-        const { what, taken } = caught.get(form) ?? {
-          what: objection(form, submitter),
-        };
-        caught.delete(form);
-        if (what) {
-          stop(event, what);
-          return;
-        }
-        const { passed } = state;
-        if (taken) {
-          event.preventDefault();
-          event.stopImmediatePropagation();
-          passed.gone = true;
-          sendCopy(taken);
-          return;
-        }
-        if (passed?.form === form) {
-          passed.gone = true;
-          // Its script may have changed where it goes since it was judged.
-          if (addressSent(to, Boolean(event.formData)) !== passed.address) {
-            stop(event, { submits: to.href });
-          }
-          return;
-        }
-      } else if (event.formData) {
-        stop(event, { submits: to.origin });
-        return;
-      }
-    }
-
-    // The user has clicked, typed or answered a dialog in the page.
-    function noteHand() {
-      state.byHand = true;
-      setTimeout(() => {
-        state.byHand = false;
-      });
-      // While the action is being watched, what it sets off is still its.
-      state.touched = true;
-      if (!state.attending || brief) {
-        end.abort();
-      }
-    }
-
-    const onHand = (event) => event.isTrusted && noteHand();
-
-    // Puts make(own) in the place of the page's function owner[name] until
-    // the guard ends. `own` is that function, for a wrapper to call.
-    function wrap(view, owner, name, make) {
-      const putBack = () => {
-        try {
-          if (owner[name] !== placed) {
-            return;
-          }
-          if (isInherited) {
-            delete owner[name];
-          } else {
-            owner[name] = own;
-          }
-        } catch {
-          // The frame has gone.
-        }
-      };
-      const own = owner[name];
-      const isInherited = !Object.hasOwn(owner, name);
-      const wrapper = exportFunction(make(own), view);
-      owner[name] = wrapper;
-      // What the page gets is not the same object as `wrapper`.
-      const placed = owner[name];
-      wraps.push(putBack);
-    }
-
-    const wraps = [];
-    const unwrap = () => wraps.splice(0).forEach((putBack) => putBack());
-    signal.addEventListener("abort", unwrap);
-
-    // What no event tells of, or tells too late.
-    function wrapIn(view) {
-      const page = view.wrappedJSObject;
-      // Only the user can answer these, unless they are the page's own.
-      for (const name of ["confirm", "prompt"]) {
-        const isFirefoxs = Function.prototype.toString
-          .call(page[name])
-          .startsWith(`function ${name}() {\n    [native code]`);
-        if (!isFirefoxs) {
-          continue;
-        }
-        wrap(view, page, name, (own) => (...given) => {
-          const answer = own.call(page, ...given);
-          if (answer !== false && answer !== null) {
-            noteHand();
-          }
-          return answer;
-        });
-      }
-      // Opening a document again takes its listeners away. write() opens
-      // one that has been read to its end.
-      const doc = page.document;
-      const open = doc.open;
-      wrap(view, doc, "open", () => (...given) => {
-        const opened = open.call(doc, ...given);
-        listenIn(view);
-        return opened;
-      });
-      for (const name of ["write", "writeln"]) {
-        wrap(view, doc, name, (own) => (...given) => {
-          if (doc.readyState === "complete") {
-            open.call(doc);
-            listenIn(view);
-          }
-          return own.call(doc, ...given);
-        });
-      }
-      wrap(view, page.Element.prototype, "attachShadow", (own) =>
-        function attachShadow(...given) {
-          const root = own.call(this, ...given);
-          listenIn(XPCNativeWrapper(root));
-          return root;
-        },
-      );
-    }
-
-    const heard = { capture: true, signal };
-    // By document or shadow root, since a frame's window outlives its page.
-    const places = new WeakSet();
-    const keyOf = (place) => place.document ?? place;
-    let stillHeard = false;
-    const onHeard = () => {
-      stillHeard = true;
-    };
-    const writing = new MutationObserver(onWritten);
-    signal.addEventListener("abort", () => writing.disconnect());
-
-    function listenIn(place) {
-      place.addEventListener("tabctl-heard", onHeard, heard);
-      place.addEventListener("submit", onSubmit, heard);
-      place.addEventListener("formdata", onFormData, heard);
-      for (const type of ["pointerdown", "mousedown", "click", "keydown"]) {
-        place.addEventListener(type, onHand, heard);
-      }
-      if (places.has(keyOf(place))) {
-        return;
-      }
-      places.add(keyOf(place));
-      writing.observe(keyOf(place), { childList: true, subtree: true });
-      const onLoad = (event) => onNavigate(event, place !== window);
-      place.navigation?.addEventListener("navigate", onLoad, heard);
-      if (place.document) {
-        wrapIn(place);
-      }
-    }
-
-    // Whether the listeners in a place are there: document.open() and
-    // document.write() take them away.
-    function isHeard(place) {
-      stillHeard = false;
-      place.dispatchEvent(new Event("tabctl-heard"));
-      return stillHeard;
-    }
-
-    // Listens in a place that was made or written since. A form in it may
-    // have been sent unheard, but no load starts before this has run.
-    function catchUp(place) {
-      const isNew = !places.has(keyOf(place));
-      if (!isNew && isHeard(place)) {
-        return;
-      }
-      listenIn(place);
-      if (isUsersOwn() || state.byHand) {
-        return;
-      }
-      for (const form of keyOf(place).querySelectorAll("form")) {
-        const target = form.getAttribute("target");
-        const verdict = judgeSubmit(form, null);
-        if (verdict?.place && !copies.has(form) && !opensHere(form, target)) {
-          haltTarget(form, target);
-          stop(null, { maybe: verdict.place });
-        }
-      }
-    }
-
-    // A frame that a script has just made is empty as yet: frames.js.
-    function listenInNew() {
-      for (const place of placesIn(document)) {
-        if (!places.has(keyOf(place))) {
-          listenIn(place);
-        }
-      }
-    }
-
-    function lookAgain() {
-      catchUp(window);
-      placesIn(document).forEach(catchUp);
-    }
-
-    function onWritten(records) {
-      const places = new Set(
-        records.map(({ target }) => {
-          const root = target.getRootNode();
-          return root.defaultView ?? root;
-        }),
-      );
-      for (const { addedNodes } of records) {
-        for (const node of addedNodes) {
-          // Also one that has gone again: its form may have been sent.
-          if (node.nodeType === Node.ELEMENT_NODE) {
-            placesIn(node).forEach((place) => places.add(place));
-          }
-        }
-      }
-      for (const place of places) {
-        if (place.document || place.host) {
-          catchUp(place);
-        }
-      }
-    }
-
-    listenIn(window);
-    listenInNew();
-    // Firefox may keep the page, timers and all, and show it again on Back,
-    // when this extension may have gone or the tab been taken back.
-    window.addEventListener("pagehide", (e) => e.isTrusted && unwrap(), heard);
-    window.addEventListener(
-      "pageshow",
-      async (event) => {
-        if (!event.isTrusted || !event.persisted) {
-          return;
-        }
-        // Wrapped before the answer comes: the page may move the tab at once.
-        const asking = browser.runtime
-          .sendMessage({ what: "agents-on" })
-          .catch(() => false);
-        [window, ...placesIn(document)]
-          .filter((place) => place.document)
-          .forEach(wrapIn);
-        if (!(await asking)) {
-          end.abort();
-        }
-      },
-      heard,
-    );
-    document.addEventListener("tabctl-frame", listenInNew, heard);
-    // Clicks in another site's frame are not heard here.
-    const looking = setInterval(() => {
-      if (isUsersOwn()) {
-        end.abort();
-      }
-    }, 1000);
-    signal.addEventListener("abort", () => clearInterval(looking));
-    return state;
-  }
-
-  // Ends the load that form may have started in the frame it goes to.
-  function haltTarget(form, target) {
-    const name = targetOf(form, target);
-    if (name === "_self") {
-      form.ownerDocument.defaultView.stop();
-      return;
-    }
-    const frame = [...document.querySelectorAll(FRAMES.join())].find(
-      (e) => e.name?.toLowerCase() === name,
-    );
-    try {
-      frame?.contentWindow.stop();
-    } catch {
-      // Another site's: only taking it out of the page ends what it loads.
-      const { parentNode, nextSibling } = frame;
-      frame.remove();
-      parentNode.insertBefore(frame, nextSibling);
-    }
-  }
-
-  // What to tell of something stopped that nobody is asked about.
-  function noteOf({ error, submits, maybe, held }) {
-    if (maybe) {
-      return {
-        note:
-          `the page has made a form to ${maybe} where tabctl could not see ` +
-          "whether it was sent, so that was stopped: the user can do it",
-      };
-    }
-    const tried =
-      held ?? (error ? "submit a form" : `submit a form to ${submits}`);
-    return {
-      note:
-        `the page then tried to ${tried} by itself, which was stopped: ` +
-        "the user can do that",
-    };
-  }
-
-  // Does `action` on element under watchOver's eye, and returns {changed};
-  // or {held, why} or {error} when it set off something that
-  // needs the user, which is then stopped.
-  async function guarded(element, terms, action) {
-    // Without these events nothing could be stopped that is not foreseen.
-    if (!("sourceElement" in (window.NavigateEvent?.prototype ?? {}))) {
-      return { error: "acting in a page needs Firefox 147 or later" };
-    }
-    if (terms.brief && guard && !guard.end.signal.aborted) {
-      // It adds nothing to what is being watched already.
-      return { changed: await watching(element, action) };
-    }
-    const state = watchOver(element, terms);
-    const changed = await watching(element, () => {
-      state.acting = true;
-      try {
-        action();
-        state.lookAgain();
-      } finally {
-        state.acting = false;
-      }
-    });
-    const { stopped, passed } = state;
-    state.attending = false;
-    state.stopped = null;
-    if (state.touched) {
-      release();
-    }
-    if (stopped && (passed || !(stopped.held || stopped.error))) {
-      return { changed: true, ...noteOf(stopped) };
-    }
-    if (stopped) {
-      // The elements of what waits stay here: a result cannot carry them.
-      const { waiting, ...told } = stopped;
-      return told;
-    }
-    return { changed };
-  }
-
-  // Lets the stopped submit go on, once the user has allowed it. The page's
-  // own handler ran when form.submit() was stopped, and must not run twice.
-  async function resume(_element, { submit, approved }) {
-    const waiting = stoppedSubmit;
-    if (!approved || waiting?.held !== approved || waiting.id !== submit) {
-      return { error: "no submit waits here" };
-    }
-    stoppedSubmit = null;
-    const { form, submitter, taken, data, controls } = waiting;
-    const done = `did: ${approved}`;
-    if (taken) {
-      const terms = { said: approved, approved };
-      const outcome = await guarded(document.body, terms, () => {
-        guard.passed = { form: sendCopy(taken), address: null, gone: true };
-      });
-      return { done, ...outcome };
-    }
-    if (!form.isConnected) {
-      return { error: "the form is gone: read the page again" };
-    }
-    // Fields that a script adds for one submit and then takes out, as JSF's
-    // links do, are put back for it.
-    const added = controls.filter((control) => !control.isConnected);
-    form.append(...added);
-    const by = submitter?.form === form ? submitter : null;
-    const place = judgeSubmit(form, by)?.place;
-    if (
-      `submit a form to ${place}` !== approved ||
-      gather(form, by) !== data
-    ) {
-      added.forEach((control) => control.remove());
-      return { error: "the form has changed: read the page again" };
-    }
-    if (!form.noValidate && !by?.formNoValidate && !form.checkValidity()) {
-      return { error: "the form is not filled in as its page wants it" };
-    }
-    const terms = {
-      said: approved,
-      form,
-      approved: `${approved}, which submits a form to ${place}`,
-    };
-    const outcome = await guarded(form, terms, () => {
-      form.requestSubmit(by);
-      added.forEach((control) => control.remove());
-    });
-    return { done, ...outcome };
   }
 
   function deepElementAt(view, x, y) {
@@ -2229,7 +1061,35 @@ globalThis.tabctlPage ??= (() => {
     }
   }
 
-  async function click(element, { approved }) {
+  // Where a form goes when this button, or none, submits it.
+  function goalOf(form, submitter = null) {
+    const { URL: here } = form.ownerDocument;
+    const itself = /^https?:/.test(here) ? here : form.baseURI;
+    const action =
+      submitter?.getAttribute("formaction") ?? form.getAttribute("action");
+    return URL.parse(action || itself, form.baseURI)?.href ?? null;
+  }
+
+  // {leaves} when `to` is on another host than the page, for agents.js to
+  // judge. It calls again with `cleared` set to that address, so a page that
+  // has changed it meanwhile is judged again.
+  function leaving(to, by, cleared) {
+    const isAway =
+      /^https?:/.test(to ?? "") && new URL(to).host !== location.host;
+    return isAway && to !== cleared ? { leaves: { to, by } } : null;
+  }
+
+  // Firefox lets no scripted submit open a new tab, so it stays in this one.
+  function keepInTab(form, submitter) {
+    const target =
+      submitter?.getAttribute("formtarget") ?? form.getAttribute("target");
+    if (!staysInTab(form, target)) {
+      form.setAttribute("target", "_self");
+      submitter?.setAttribute("formtarget", "_self");
+    }
+  }
+
+  async function click(element, { cleared }) {
     if (isDisabled(element)) {
       return { error: `${describe(element)} is disabled` };
     }
@@ -2239,7 +1099,7 @@ globalThis.tabctlPage ??= (() => {
     }
     const reached = reachedFrom(point.target);
     if (reached.some((e) => e.localName === "input" && e.type === "file")) {
-      return { error: "choosing files is left to the user" };
+      return { error: "tabctl cannot choose files" };
     }
     const link = reached.find((e) => e.matches(":any-link"));
     const address = link ? addressOf(link) : null;
@@ -2255,40 +1115,55 @@ globalThis.tabctlPage ??= (() => {
       pressed !== element &&
       contains(element, pressed) &&
       nameFor(pressed) !== nameFor(element);
-    let said =
-      `click ${describe(element)}` +
-      (inner ? `, on its ${describe(pressed)}` : "") +
-      around(pressed ?? element);
-    const { error, form, clause, why } = judgeClick(
-      element,
-      point.target,
-      allowed,
-    );
-    if (why === NAMED && link && /^https?:/.test(address)) {
-      said += `, which leads to ${address.replace(location.origin, "")}`;
-    }
-    if (error) {
-      return { error };
-    }
-    if (why && approved !== said + clause) {
-      return { held: said + clause, why };
+    const done =
+      `clicked ${describe(element)}` +
+      (inner ? `, on its ${describe(pressed)}` : "");
+    const logged = done + around(pressed ?? element);
+    const submitter = reached.find(isSubmitter);
+    const away = link
+      ? leaving(address, "link", cleared)
+      : submitter &&
+        leaving(goalOf(submitter.form, submitter), "form", cleared);
+    if (away) {
+      return away;
     }
     // Firefox opens no new tab for a scripted click, so agents.js does.
-    const opensTab =
+    if (
       link &&
       /^https?:/.test(address) &&
-      !staysInTab(link, link.getAttribute("target"));
-    if (opensTab) {
-      return { opens: address, done: `opened ${describe(link)}` };
+      !staysInTab(link, link.getAttribute("target"))
+    ) {
+      return { opens: address, done, logged };
     }
-    const terms = { said, form, approved };
-    const done = `clicked ${describe(element)}`;
+    if (submitter) {
+      const missing = missingIn(submitter);
+      if (missing) {
+        return missing;
+      }
+      keepInTab(submitter.form, submitter);
+    }
     const role = roleOf(element);
-    const outcome = await guarded(element, terms, () => press(point));
+    const changed = await watching(element, () => press(point));
     const now = ["checkbox", "radio", "switch"].includes(role)
       ? `, now ${statesOf(element, role)[0]}`
       : "";
-    return { done: done + now, ...outcome };
+    return { done: done + now, logged, changed };
+  }
+
+  // The browser does not submit a form with such a field.
+  function missingIn(submitter) {
+    const { form } = submitter;
+    const field =
+      !form.noValidate &&
+      !submitter.formNoValidate &&
+      [...form.elements].find((e) => e.willValidate && !e.validity.valid);
+    return field
+      ? {
+          error:
+            `${describe(field)} is not filled in as the page wants it: ` +
+            `"${cut(plain(squash(field.validationMessage)), SAID_LIMIT)}"`,
+        }
+      : null;
   }
 
   // Sets a field's text and tells the page as typing would.
@@ -2365,8 +1240,8 @@ globalThis.tabctlPage ??= (() => {
     if (isSecret(element)) {
       return {
         error:
-          `${describe(element)} takes a password, card or code: the user ` +
-          "fills it in",
+          `${describe(element)} takes a password, card or code, which ` +
+          "agents do not type: `tabctl page login` fills in a saved login",
       };
     }
     if (isDisabled(element) || element.readOnly) {
@@ -2375,25 +1250,13 @@ globalThis.tabctlPage ??= (() => {
     const done = `typed into ${describe(element)}`;
     const rich = element.isContentEditable;
     const wanted = append && !rich ? element.value + text : text;
-    // Typing in one is never approved: a page that submits on it would
-    // submit half-filled forms.
-    const outcome = await guarded(element, { said: done }, () => {
+    const act = () => {
       if (rich) {
-        setRichText(element, text, append);
-      } else {
-        setText(element, wanted);
+        return setRichText(element, text, append);
       }
-    });
-    if (outcome.held) {
-      return {
-        error:
-          `typing into ${describe(element)} submits a form, which was ` +
-          "stopped: the user has to fill it in",
-      };
-    }
-    if (outcome.error) {
-      return outcome;
-    }
+      setText(element, wanted);
+    };
+    await watching(element, act);
     const form = FORMS[element.type];
     if (!rich && form && element.value === "" && wanted !== "") {
       return { error: `${describe(element)} takes ${form}` };
@@ -2405,17 +1268,17 @@ globalThis.tabctlPage ??= (() => {
       return {
         error:
           `${describe(element)} did not take the text: some editors ` +
-          "ignore scripted typing, and then the user has to type it",
+          "ignore scripted typing, and only the user can type there",
       };
     }
     const reads =
       rich || element.value === wanted
         ? null
         : cut(plain(element.value), NAME_LIMIT);
-    return { done, reads, ...outcome, changed: true };
+    return { done, reads, changed: true };
   }
 
-  async function select(element, { option, approved }) {
+  async function select(element, { option }) {
     if (element.localName !== "select") {
       return {
         error:
@@ -2424,7 +1287,7 @@ globalThis.tabctlPage ??= (() => {
       };
     }
     if (isSecret(element)) {
-      return { error: `${describe(element)} is for the user to fill in` };
+      return { error: `${describe(element)} takes card details` };
     }
     const wanted = squash(option).toLowerCase();
     const choice = [...element.options].find(
@@ -2434,14 +1297,7 @@ globalThis.tabctlPage ??= (() => {
       return { error: `${describe(element)} has no choice "${option}"` };
     }
     const label = `"${cut(plain(squash(choice.label)), SAID_LIMIT)}"`;
-    const said = `choose ${label} in ${describe(element)}`;
-    // With a button beside the list, choosing does nothing yet.
-    const waits = element.form && defaultButton(element.form);
-    if (!waits && SAYS.entry(squash(choice.label)) && approved !== said) {
-      return { held: said, why: NAMED };
-    }
-    const terms = { said, approved };
-    const outcome = await guarded(element, terms, () => {
+    await watching(element, () => {
       element.focus({ preventScroll: true });
       if (element.multiple) {
         choice.selected = true;
@@ -2453,7 +1309,6 @@ globalThis.tabctlPage ??= (() => {
     });
     return {
       done: `chose ${label} in ${describe(element)}`,
-      ...outcome,
       changed: true,
     };
   }
@@ -2489,13 +1344,12 @@ globalThis.tabctlPage ??= (() => {
 
   async function scroll(element, { to }) {
     const scroller = scrollerFor(element);
-    const terms = { said: `scroll ${to}`, brief: true };
     if (to === "here") {
-      const outcome = await guarded(element, terms, () =>
+      await watching(element, () =>
         element.scrollIntoView({ block: "center", behavior: "instant" }),
       );
       const done = `scrolled to ${describe(element)}`;
-      return { done, ...outcome, changed: true };
+      return { done, changed: true };
     }
     const before = scroller.scrollTop;
     const page = scroller.clientHeight * 0.9;
@@ -2505,14 +1359,13 @@ globalThis.tabctlPage ??= (() => {
       top: 0,
       bottom: scroller.scrollHeight,
     }[to];
-    const outcome = await guarded(scroller, terms, () =>
+    await watching(scroller, () =>
       scroller.scrollTo({ top, behavior: "instant" }),
     );
     const room = scroller.scrollHeight - scroller.clientHeight;
     const share = room > 0 ? Math.round((scroller.scrollTop / room) * 100) : 100;
     return {
       done: `scrolled ${to}, now at ${share}%`,
-      ...outcome,
       changed: scroller.scrollTop !== before,
     };
   }
@@ -2538,35 +1391,12 @@ globalThis.tabctlPage ??= (() => {
     }
   }
 
-  // What a field held when the user was asked about Enter in it.
-  const asked = new WeakMap();
-
-  async function pressKey(element, { key, approved }) {
+  async function pressKey(element, { key, cleared }) {
     if (!Object.hasOwn(KEYS, key)) {
       return { error: `no such key: ${key}` };
     }
-    const typed = isTypedIn(element) && !isSecret(element);
-    const text = typed ? squash(element.value ?? element.innerText) : "";
-    const button =
-      key === "Enter" && element.localName === "input" && element.form
-        ? defaultButton(element.form)
-        : null;
-    const shown = plain(text);
-    const rest =
-      shown.length > NAME_LIMIT
-        ? ` (${shown.length} characters, ending in "${shown.slice(-SAID_LIMIT)}")`
-        : "";
-    const said =
-      `press ${key} in ${describe(element)}` +
-      (key === "Enter" && text
-        ? `, which holds "${cut(shown, NAME_LIMIT)}"${rest}`
-        : "") +
-      // Enter in a form does what its first button does.
-      (button ? `, which presses ${describe(button)}` : "");
-    let form = null;
     if (key === "Enter") {
-      // Elsewhere Enter is a click by another name, and may reach a field's
-      // own handler for sending.
+      // The page would ignore a scripted Enter elsewhere.
       if (!isTypedIn(element)) {
         return {
           error:
@@ -2574,19 +1404,22 @@ globalThis.tabctlPage ??= (() => {
             "to press, or name the field",
         };
       }
-      const verdict = judgeEnter(element);
-      if (verdict.error) {
-        return verdict;
+      const form = element.localName === "input" ? element.form : null;
+      if (form) {
+        const button = defaultButton(form);
+        const away = leaving(goalOf(form, button), "form", cleared);
+        if (away) {
+          return away;
+        }
+        keepInTab(form, button);
       }
-      const { clause, why } = verdict;
-      // The panel shows a long text only in part.
-      const isSame = approved === said + clause && asked.get(element) === text;
-      if (why && !isSame) {
-        asked.set(element, text);
-        return { held: said + clause, why };
-      }
-      form = verdict.form;
     }
+    const done = `pressed ${key} in ${describe(element)}`;
+    const changed = await watching(element, () => pressOn(element, key));
+    return { done, changed };
+  }
+
+  function pressOn(element, key) {
     const init = {
       key,
       code: key,
@@ -2596,20 +1429,15 @@ globalThis.tabctlPage ??= (() => {
       cancelable: true,
       composed: true,
     };
-    const done = `pressed ${key} in ${describe(element)}`;
-    const terms = { said, form, approved };
-    const outcome = await guarded(element, terms, () => {
-      element.focus?.({ preventScroll: true });
-      const goesOn =
-        element.dispatchEvent(new KeyboardEvent("keydown", init)) &&
-        (key !== "Enter" ||
-          element.dispatchEvent(new KeyboardEvent("keypress", init)));
-      if (goesOn && key === "Enter" && element.localName === "input") {
-        submitFrom(element);
-      }
-      element.dispatchEvent(new KeyboardEvent("keyup", init));
-    });
-    return { done, ...outcome };
+    element.focus?.({ preventScroll: true });
+    const goesOn =
+      element.dispatchEvent(new KeyboardEvent("keydown", init)) &&
+      (key !== "Enter" ||
+        element.dispatchEvent(new KeyboardEvent("keypress", init)));
+    if (goesOn && key === "Enter" && element.localName === "input") {
+      submitFrom(element);
+    }
+    element.dispatchEvent(new KeyboardEvent("keyup", init));
   }
 
   // What Firefox does for a real Enter in a field.
@@ -2625,13 +1453,176 @@ globalThis.tabctlPage ??= (() => {
     }
   }
 
+  // --- Logging in ---
+
+  // Passwords and codes put in this page, which `read` never shows, also
+  // when the page shows them in another place.
+  const filled = [];
+
+  const CODE_NAME =
+    /\b(otp|totp|2 ?fa|mfa|(verification|authentication|authenticator|auth|login|security) ?code|one ?time ?(code|password))\b|인증 ?(번호|코드)/i;
+  const USER_NAME = /user|login|e ?mail|account|identifier|아이디|이메일/i;
+  const namesOf = (field) =>
+    [
+      field.name,
+      field.id,
+      field.placeholder,
+      field.getAttribute("title"),
+      ...givenNames(field),
+    ].map((name) => inWords(name ?? ""));
+  const isNamed = (field, pattern) =>
+    namesOf(field).some((name) => pattern.test(name));
+  const isFor = (field, use) =>
+    (field.getAttribute("autocomplete") ?? "").split(/\s+/).includes(use);
+
+  function shownFields() {
+    const roots = [document, ...placesIn(document).filter((p) => !p.document)];
+    return roots
+      .flatMap((root) => [...root.querySelectorAll("input")])
+      .filter((e) => {
+        const { width, height } = e.getBoundingClientRect();
+        const isSeen = e.checkVisibility({
+          opacityProperty: true,
+          visibilityProperty: true,
+        });
+        return isSeen && width > 1 && height > 1 && !isDisabled(e) && !e.readOnly;
+      });
+  }
+
+  // What of a login the page asks for: {user, password, codes, form}, each
+  // null or a field of it, or {error}.
+  function findLogin() {
+    const fields = shownFields();
+    const takesText = (e) => ["text", "email", "tel", "number"].includes(e.type);
+    const together = (a, b) => a.form === b.form;
+    const secrets = fields.filter((e) => e.type === "password");
+    const candidates = secrets.filter(
+      (e) =>
+        !isFor(e, "new-password") &&
+        secrets.filter((other) => together(e, other)).length === 1,
+    );
+    const marked = candidates.filter((e) => isFor(e, "current-password"));
+    const [password, another] = marked.length > 0 ? marked : candidates;
+    if (another) {
+      return { error: "the page shows several forms that take a password" };
+    }
+    if (password) {
+      const before = fields.slice(0, fields.indexOf(password));
+      const user = before.findLast(
+        (e) => together(e, password) && takesText(e) && !isSecret(e),
+      );
+      return { user: user ?? null, password, codes: null, form: password.form };
+    }
+    if (secrets.length > 0) {
+      return {
+        error: "the page asks for a new password, which only the user sets",
+      };
+    }
+    const takesCard = fields.some((e) =>
+      /(^|\s)cc-/.test(e.getAttribute("autocomplete") ?? ""),
+    );
+    const code = fields.find(
+      (e) =>
+        takesText(e) &&
+        (isFor(e, "one-time-code") || (!takesCard && isNamed(e, CODE_NAME))),
+    );
+    if (code) {
+      // Some pages take each digit in a box of its own.
+      const boxes = fields.filter(
+        (e) => together(e, code) && takesText(e) && e.maxLength === 1,
+      );
+      const codes = code.maxLength === 1 ? boxes : [code];
+      return { user: null, password: null, codes, form: code.form };
+    }
+    const users = fields.filter(
+      (e) =>
+        takesText(e) &&
+        (isFor(e, "username") ||
+          (e.form?.querySelector('input[type="password"]') &&
+            isNamed(e, USER_NAME))),
+    );
+    if (users.length === 1) {
+      return { user: users[0], password: null, codes: null, form: users[0].form };
+    }
+    return { error: "no login form is on show in this page" };
+  }
+
+  // {wants, to}: which parts of a login the page takes now, and where its
+  // form goes.
+  function seekLogin() {
+    const found = findLogin();
+    if (found.error) {
+      return found;
+    }
+    const wants = [
+      found.user && "user",
+      found.password && "password",
+      found.codes && "code",
+    ].filter(Boolean);
+    const { form } = found;
+    return { wants, to: form && goalOf(form, defaultButton(form)) };
+  }
+
+  // Puts a login in the page's form and sends it once. `to` is where the
+  // form went when agents.js judged it.
+  async function fillLogin({ to, user, password, code }) {
+    const found = findLogin();
+    if (found.error) {
+      return found;
+    }
+    const { form } = found;
+    const button = form && defaultButton(form);
+    if ((form && goalOf(form, button)) !== to) {
+      return { error: "the page has just changed: try again" };
+    }
+    const secrets = [found.password, ...(found.codes ?? [])].filter(Boolean);
+    secrets.forEach((field) => passwords.add(field));
+    filled.push(...[password, code].filter(Boolean));
+    const empty = () => secrets.forEach((field) => setText(field, ""));
+    if (found.user) {
+      setText(found.user, user);
+    }
+    if (found.password) {
+      setText(found.password, password);
+    }
+    found.codes?.forEach((field, i) =>
+      setText(field, found.codes.length > 1 ? (code[i] ?? "") : code),
+    );
+    // Many pages enable their button only once the fields are filled in.
+    await pause(LOOK_MS);
+    const last = secrets.at(-1) ?? found.user;
+    if (!last.isConnected) {
+      return { sent: true, changed: true };
+    }
+    const missing = button && (missingIn(button) ?? null);
+    if (missing || (button && isDisabled(button))) {
+      empty();
+      return missing ?? { error: `${describe(button)} stays disabled` };
+    }
+    if (form) {
+      // By GET, a page whose script does not take over would put the
+      // password in the address.
+      form.method = "post";
+      button?.removeAttribute("formmethod");
+      keepInTab(form, button);
+    }
+    const point = button && pressPoint(button);
+    const changed = await watching(last, () => {
+      if (point && !point.error) {
+        press(point);
+      } else {
+        pressOn(last, "Enter");
+      }
+    });
+    return { sent: true, changed };
+  }
+
   const ACTIONS = {
     click,
     type,
     select,
     scroll,
     press: pressKey,
-    resume,
   };
   let acting = false;
 
@@ -2640,8 +1631,7 @@ globalThis.tabctlPage ??= (() => {
     if (acting) {
       return { error: "another action is still running in this tab" };
     }
-    // What follows could be either's, and so be stopped or let go wrongly.
-    if (!request.approved && isUserAtWork()) {
+    if (navigator.userActivation?.isActive) {
       return { error: "the user is at work in this page: try again shortly" };
     }
     const action = lookUp(ACTIONS, kind);
@@ -2660,11 +1650,7 @@ globalThis.tabctlPage ??= (() => {
     }
     acting = true;
     try {
-      const result = await action(element, request);
-      // What has the focus now may not have it once the user answers.
-      return result.held && element
-        ? { ...result, ref: refOf(element) }
-        : result;
+      return await action(element, request);
     } finally {
       acting = false;
     }
@@ -2691,6 +1677,7 @@ globalThis.tabctlPage ??= (() => {
     read: numbered(read),
     check: numbered(check),
     act: numbered(act),
-    release,
+    seekLogin: numbered(seekLogin),
+    fillLogin: numbered(fillLogin),
   };
 })();
