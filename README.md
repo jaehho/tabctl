@@ -2,6 +2,8 @@
 
 List, focus, open, close and group Firefox tabs from the command line, sort tabs into tab groups by rules, and close duplicate tabs or tabs you have not used for a while.
 
+It also lets an AI agent, such as Claude Code, read, click and type in the tabs you hand over to it, and in no others: see [Tabs handed over to agents](#tabs-handed-over-to-agents).
+
 A Firefox extension keeps a connection open to a small native host, and the `tabctl` command reaches the host over a Unix socket. The extension carries out each request with Firefox's `tabs` and `tabGroups` APIs, so it works on the Firefox you have open, with its real tab groups.
 
 ## Install
@@ -80,9 +82,48 @@ urls = ["https://docs.*", "https://*.readthedocs.io/*"]
 
 `tabctl apply` does the same for every tab open, such as those open before you wrote a rule (`--rules FILE` reads another file), and also gives each existing group its rule's color, which the automatic sorting leaves alone.
 
+### Tabs handed over to agents
+
+Click tabctl's button in Firefox's toolbar to hand the tab on show over to agents, and click it again to take the tab back. The first time on a site, Firefox asks whether tabctl may access it; that is remembered, and about:addons takes it away again. A handed-over tab sits in a tab group of its own titled "🤖 agent", and goes back to its old group, or its pin, when you take it back. The hand-over also ends when the tab leaves that group or closes, and when Firefox or the extension restarts. A keyboard shortcut for the button can be set in about:addons, gear menu, Manage Extension Shortcuts.
+
+Nothing but that button hands a tab over: `tabctl` has no command for it. In a tab that is handed over, an agent can do this:
+
+```sh
+tabctl page ls                    # the tabs handed over
+tabctl page read                  # the page as text, with a reference like [e12] on each control
+tabctl page read --controls       # only what can be clicked or filled in
+tabctl page click e12
+tabctl page type e7 'some text'   # --append adds to what is there, --enter presses Enter after it
+tabctl page select e9 'Green'
+tabctl page scroll down           # up, top, bottom, or here e12
+tabctl page press Escape          # Enter, Escape and the arrows
+tabctl page go https://example.org/
+tabctl page wait                  # until the page differs from the one last read
+tabctl page wait --text 'Saved'   # --gone TEXT, --url PATTERN, --answer
+tabctl page cancel                # withdraw what waits for you
+```
+
+`--tab ID` names the tab when several are handed over. [`skills/firefox-tabs`](skills/firefox-tabs/SKILL.md) is a skill that teaches Claude Code this: link that folder into `~/.claude/skills/`.
+
+**What waits for you.** The button shows a "?" and opens a small panel, and nothing happens until you press Allow there (the command ends with exit status 3) when an agent wants to:
+
+- click something whose name says that it sends, publishes, buys, pays or deletes, in English, Portuguese, Spanish, French, German or Korean;
+- submit a form that is not a search, or press Enter in a text field that is not a search field;
+- go to a site you have not allowed in that tab, by address or by link. When a page goes to one by itself, the agent can neither read nor act there until you allow it. Each host and port counts as a site of its own.
+
+This catches what is plainly labelled. An icon with no name, or a "Continue" that places an order, goes through, so hand over only what you would let the agent act on.
+
+**What an agent never gets:** what is in a password, card number or one-time-code field, which it cannot fill in either; and file uploads.
+
+**What a page can do to an agent.** A page's text can try to give the agent instructions. `read` puts it between two lines with a random mark that the page cannot know, and removes characters that cannot be seen, but whether the agent keeps to your instructions is up to the agent.
+
+**What does not work.** Clicks and typing are ordinary scripted events, which a site can tell from yours and may ignore; `tabctl` says when nothing on the page changed. Frames from other sites are not read, and a link that opens a new tab is refused, since the new tab would not be handed over. While a tab is handed over, any program running as you can use it through tabctl, as with the other commands.
+
 ## How it works
 
 When the extension starts it connects to the native host `dev.jaeho.tabctl` (`tabctl native-host`, `src/tabctl/host.py`), which Firefox starts and keeps while the connection is open, and reconnects with a growing delay if it closes. The host listens on `$XDG_RUNTIME_DIR/tabctl/host.sock`, readable by this user only. Each `tabctl` call sends one JSON request line there; the host passes it to the extension (`extension/background.js`) with an id and returns the extension's reply. Replies wait up to 4 s, and the command up to 6 s.
+
+The hand-overs, and what may be done in them, are held in the extension alone (`extension/handover.js`), in memory: the command line and the host only pass requests on. `extension/page.js` is put into a handed-over page at each `tabctl page` call, and reads it and acts on it there. The extension declares every site as an optional permission and asks Firefox for one at a time.
 
 The extension also tells the host each time a tab's address changes. The host reads the rules, asks the extension for the tabs and groups, and asks it to group the tabs that moved, one batch at a time, so tabs that open together for a group that is not there yet make one group. If the rules file is broken, the host writes why to Firefox's standard error and leaves the tabs be; `tabctl apply` shows the same error.
 
@@ -116,10 +157,12 @@ It runs the tests and lint, writes the version into `extension/manifest.json`, `
 ```sh
 make test            # rules, the host's protocol and the launcher, on scratch sockets
 make check-firefox   # end to end in a headless Firefox (~40 s)
+make check-page      # `tabctl page` the same way (~25 s)
+make try             # this tree's extension in a Firefox window with a profile of its own
 make lint
 ```
 
-`make check-firefox` runs Firefox headless with its own HOME, profile and runtime directory, loads the extension unpacked from `extension/`, and drives every command through the launcher, including that the host stays connected after Firefox's idle timeout for backgrounds has passed. It never touches your Firefox, its profile or the host you installed.
+`make check-firefox` runs Firefox headless with its own HOME, profile and runtime directory, loads the extension unpacked from `extension/`, and drives every command through the launcher, including that the host stays connected after Firefox's idle timeout for backgrounds has passed. It never touches your Firefox, its profile or the host you installed. `make check-page` does the same for `tabctl page`, and clicks the toolbar button and answers Firefox's prompt through Marionette, which only that scratch Firefox is started with.
 
 Not checked yet: whether `open` raises the Firefox window on Wayland. It activates the tab and asks Firefox to focus its window; whether that window comes to the front is up to the compositor.
 

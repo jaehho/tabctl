@@ -33,7 +33,10 @@ POLL_S = 0.5
 # Joiners shape words and emoji, so they stay when the rest of their
 # category, which nobody can see, goes.
 JOINERS = "\u200c\u200d"
-UNNAMED_WRAPPERS = ("listitem", "row")
+# Without a name these say nothing beyond the text in them.
+WRAPPERS = ("listitem", "row", "img")
+# A click goes by reference, so a long address is cut.
+URL_LIMIT = 120
 
 Ask = Callable[[str, dict], dict]
 
@@ -187,7 +190,9 @@ def format_line(line: dict) -> str:
         tail = [f"and {more} more"] if more else []
         parts.append(f"of {' / '.join(options + tail)}")
     if line.get("url"):
-        parts.append(f"-> {clean_text(line['url'])}")
+        url = clean_text(line["url"])
+        cut = f"{url[:URL_LIMIT]}…" if len(url) > URL_LIMIT else url
+        parts.append(f"-> {cut}")
     if line.get("states"):
         parts.append(f"({', '.join(clean_text(s) for s in line['states'])})")
     return " ".join(parts)
@@ -196,25 +201,24 @@ def format_line(line: dict) -> str:
 def format_outline(lines: list[dict]) -> str:
     """The page's lines, indented by depth.
 
-    A list item or table row that has only its text says it on one line.
+    A list item or table row that starts with text says it on its own
+    line; one that starts with something else is only its indentation.
     """
     out = []
-    pending = None
+    wrapper = None
     for line in lines:
-        if pending is not None:
-            joined = line["role"] == "text" and line["depth"] > pending[0]
-            text = format_line(line) if joined else ""
-            out.append(f"{'  ' * pending[0]}{pending[1]} {text}".rstrip())
-            pending = None
-            if joined:
-                continue
         written = format_line(line)
-        if written in UNNAMED_WRAPPERS:
-            pending = (line["depth"], written)
+        if written in WRAPPERS:
+            wrapper = line
+            continue
+        opens = wrapper is not None and line["depth"] > wrapper["depth"]
+        if opens and line["role"] == "text":
+            out.append(
+                "  " * wrapper["depth"] + f"{wrapper['role']} {written}"
+            )
         elif written:
             out.append("  " * line["depth"] + written)
-    if pending is not None:
-        out.append("  " * pending[0] + pending[1])
+        wrapper = None
     return "\n".join(out)
 
 

@@ -1,12 +1,12 @@
 # tabctl - list, focus, open and group Firefox tabs from the command line.
 
-.PHONY: help run test check-firefox lint fmt xpi release install uninstall package clean
+.PHONY: help run try test check-firefox check-page lint fmt xpi release install uninstall package clean
 
 PREFIX       ?= $(HOME)/.local
 # Firefox reads a user's native messaging hosts only from here, though
 # its profiles now live under ~/.config/mozilla.
 NATIVE_HOSTS ?= $(HOME)/.mozilla/native-messaging-hosts
-PY_FILES     := src tests scripts/check-firefox scripts/release
+PY_FILES     := src tests scripts/check-firefox scripts/check-page scripts/release
 
 help:            ## this list
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*## /\t/' | expand -t16
@@ -14,11 +14,17 @@ help:            ## this list
 run:             ## the CLI from this tree: make run ARGS=ls
 	scripts/tabctl-live $(ARGS)
 
+try:             ## this tree's extension in a Firefox window with a profile of its own
+	scripts/try-firefox
+
 test:            ## rules, the host's protocol and the launcher, on scratch sockets
 	uv run python -m unittest discover -s tests -t . -v
 
 check-firefox:   ## end to end in a headless Firefox with a scratch profile and HOME (~40 s)
 	scripts/check-firefox
+
+check-page:      ## `tabctl page` end to end, the same way (~25 s)
+	scripts/check-page
 
 lint:            ## ruff
 	uv run ruff check $(PY_FILES)
