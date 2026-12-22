@@ -8,7 +8,6 @@ only through clean_text and between the two lines of fence_text.
 
 import argparse
 import json
-import os
 import re
 import secrets
 import sys
@@ -17,14 +16,10 @@ import unicodedata
 from collections.abc import Callable
 from datetime import datetime
 from fnmatch import fnmatchcase
+from pathlib import Path
 
 from tabctl.client import TabctlError
-from tabctl.pagelog import (
-    KEEP_DAYS,
-    find_log_dir,
-    parse_time,
-    read_entries,
-)
+from tabctl.pagelog import find_log, parse_time, read_entries
 
 REFUSED_STATUS = 3
 # How the extension's refusals begin (refuse, in extension/agents.js).
@@ -159,8 +154,8 @@ def add_page_parser(sub) -> None:
 
     log = add(
         "log",
-        f"print the record of these commands, kept for {KEEP_DAYS} days, "
-        "without asking Firefox",
+        "print the record of these commands, two lines for each: what was "
+        "asked, before it was done, and how it ended",
         tab=None,
     )
     log.add_argument(
@@ -170,6 +165,12 @@ def add_page_parser(sub) -> None:
         help="90m, 2d, 14:30 or 2026-12-22T14:30 (default: %(default)s)",
     )
     log.add_argument("--until", metavar="TIME", help="written the same way")
+    log.add_argument(
+        "--file",
+        type=Path,
+        default=find_log(),
+        help="read a copy instead (default: %(default)s)",
+    )
 
 
 def run_page(args: argparse.Namespace, ask: Ask) -> int:
@@ -483,30 +484,45 @@ def wait_for_page(args: argparse.Namespace, ask: Ask) -> int:
 def describe_entry(entry: dict) -> str:
     """A record's entry on one line. Its names of elements and its
     addresses are the page's words."""
+    text = entry.get("text")
     parts = [
         entry["time"],
-        str(entry.get("session", entry.get("pid", "?")))[:8],
-        f"tab {entry['tab']}" if entry.get("tab") is not None else "",
-        str(entry.get("command")),
-        entry.get("element") or "",
-        json.dumps(entry["text"], ensure_ascii=False)
-        if entry.get("text")
-        else "",
-        f"on {entry['address']}" if entry.get("address") else "",
-        f"to {entry['to']}" if entry.get("to") else "",
-        f"-> {entry.get('result')}",
-        entry.get("said") or "",
+        entry.get("id"),
+        f"session {str(entry['session'])[:8]}" if "session" in entry else None,
+        f"tab {entry['tab']}" if "tab" in entry else None,
+        entry.get("command"),
+        entry.get("key"),
+        entry.get("element"),
+        json.dumps(text, ensure_ascii=False) if text else None,
+        f"on {entry['address']}" if "address" in entry else None,
+        f"to {entry['to']}" if "to" in entry else None,
+        f"-> {entry['result']}" if "result" in entry else None,
+        entry.get("said"),
     ]
-    return clean_text("  ".join(part for part in parts if part))
+    return clean_text("  ".join(str(p) for p in parts if p is not None))
 
 
 def print_log(args: argparse.Namespace, _ask: Ask) -> int:
     now = datetime.now().astimezone()
     until = now if args.until is None else parse_time(args.until, now)
     since = parse_time(args.since, now)
-    for entry in read_entries(find_log_dir(os.environ), since, until):
-        # Without --json for people, with it as it is on disk.
-        print(json.dumps(entry) if args.json else describe_entry(entry))
+    unreadable = 0
+    try:
+        for entry in read_entries(args.file, since, until):
+            if entry is None:
+                unreadable += 1
+            else:
+                line = (
+                    json.dumps(entry) if args.json else describe_entry(entry)
+                )
+                print(line)
+    except OSError as error:
+        raise TabctlError(f"no record to read: {error}") from None
+    if unreadable:
+        sys.stderr.write(
+            f"tabctl: {unreadable} lines in {args.file} are not entries: "
+            "another program wrote them\n"
+        )
     return 0
 
 

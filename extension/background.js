@@ -10,31 +10,42 @@ const RETRY_MS = { first: 1000, max: 60000 };
 
 let retryMs = RETRY_MS.first;
 let port = null;
+// The signed channel (channel.js) of the port, once the host has said hello.
+let channel = null;
+// Signing takes a moment, and what is sent and what comes keep their order.
+let sending = Promise.resolve();
+let receiving = Promise.resolve();
 
 function connect() {
   const native = browser.runtime.connectNative(HOST);
   port = native;
-  native.onMessage.addListener((message) => receive(native, message));
+  native.onMessage.addListener((message) => {
+    receiving = receiving
+      .then(() => receive(native, message))
+      .catch((error) => console.warn("tabctl: message:", error.message));
+  });
   native.onDisconnect.addListener((gone) => {
     console.warn("tabctl: host gone:", gone.error?.message ?? "closed");
     if (port === native) {
       port = null;
-      loseVault(); // agents.js
+      channel = null;
+      loseHost(); // agents.js
     }
     setTimeout(connect, retryMs);
     retryMs = Math.min(retryMs * 2, RETRY_MS.max);
   });
 }
 
-// Whether there was a host to tell.
-function tellHost(message) {
-  try {
-    port?.postMessage(message);
-    return port !== null;
-  } catch (error) {
-    console.warn("tabctl: cannot tell the host:", error.message);
+// Whether there was a host to tell. isSigned is for what concerns agents.
+function tellHost(message, { isSigned = false } = {}) {
+  const [to, by] = [port, channel];
+  if (!to || (isSigned && !by)) {
     return false;
   }
+  sending = sending
+    .then(async () => to.postMessage(isSigned ? await by.seal(message) : message))
+    .catch((error) => console.warn("tabctl: cannot tell the host:", error.message));
+  return true;
 }
 
 // Firefox reports a tab that open has just made at about:blank until
@@ -96,33 +107,51 @@ function addressOf(tab) {
   return tab.url === "about:blank" ? (opening.get(tab.id) ?? tab.url) : tab.url;
 }
 
-async function receive(port, message) {
+// Settles once the message is known and in hand, not when it is answered.
+async function receive(from, message) {
+  if (from !== port) {
+    return;
+  }
   if (message.hello !== undefined) {
     retryMs = RETRY_MS.first;
-    return;
-  }
-  // The host's own words, not a request that it relays.
-  if (message.vault !== undefined || message.login !== undefined) {
-    heedVault(message); // agents.js
-    return;
-  }
-  const { id, cmd, args } = message;
-  try {
-    if (Object.hasOwn(PAGE_HANDLERS, cmd)) {
-      const command = cmd.replace("page-", "");
-      // agents.js
-      const answer = await recorded(command, PAGE_HANDLERS[cmd], args ?? {});
-      port.postMessage({ id, ok: answer.error === undefined, ...answer });
-      return;
+    if (!channel && message.key) {
+      channel = makeChannel(message.key);
     }
+    return;
+  }
+  if (message.sealed === undefined) {
+    answer(message);
+    return;
+  }
+  const known = await channel?.unseal(message);
+  if (!known) {
+    console.warn("tabctl: a message that is not the host's");
+  } else if (known.cmd) {
+    answerPage(known);
+  } else {
+    const fill = known.fill && (await channel.reveal(known.fill));
+    heedHost({ ...known, fill }); // agents.js
+  }
+}
+
+async function answerPage({ id, cmd, args }) {
+  // agents.js
+  const reply = Object.hasOwn(PAGE_HANDLERS, cmd)
+    ? await recorded(id, cmd.replace("page-", ""), PAGE_HANDLERS[cmd], args ?? {})
+    : { error: `unknown command: ${cmd}` };
+  tellHost({ id, ok: reply.error === undefined, ...reply }, { isSigned: true });
+}
+
+async function answer({ id, cmd, args }) {
+  try {
     const handler = Object.hasOwn(HANDLERS, cmd) ? HANDLERS[cmd] : null;
     if (!handler) {
       throw new Error(`unknown command: ${cmd}`);
     }
     const result = await handler(args ?? {});
-    port.postMessage({ id, ok: true, result });
+    tellHost({ id, ok: true, result });
   } catch (error) {
-    port.postMessage({ id, ok: false, error: String(error.message ?? error) });
+    tellHost({ id, ok: false, error: String(error.message ?? error) });
   }
 }
 

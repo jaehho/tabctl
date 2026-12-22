@@ -4,9 +4,10 @@ import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 from tabctl.pagelog import (
-    KEEP_DAYS,
+    LogError,
     describe_caller,
     parse_time,
     read_entries,
@@ -20,15 +21,20 @@ class PageLog(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        self.folder = Path(scratch.name) / "log"
+        self.path = Path(scratch.name) / "log"
+        self.path.touch()
+        # Only root can make a file append-only.
+        sealed = mock.patch("tabctl.pagelog.is_append_only", lambda _: True)
+        sealed.start()
+        self.addCleanup(mock.patch.stopall)
 
     def names(self, since, until):
-        found = read_entries(self.folder, since, until)
-        return [entry["n"] for entry in found]
+        found = read_entries(self.path, since, until)
+        return [entry and entry["n"] for entry in found]
 
     def test_gives_back_a_range_of_time(self):
         for n, ago in enumerate((30, 26, 2, 0)):
-            write_entry(self.folder, {"n": n}, NOW - timedelta(hours=ago))
+            write_entry(self.path, {"n": n}, NOW - timedelta(hours=ago))
         self.assertEqual(
             self.names(NOW - timedelta(days=9), NOW), [0, 1, 2, 3]
         )
@@ -36,23 +42,24 @@ class PageLog(unittest.TestCase):
         self.assertEqual(self.names(NOW - day, NOW), [1, 2, 3])
         self.assertEqual(self.names(NOW - day, NOW - day), [1])
 
-    def test_a_broken_line_hides_no_other(self):
-        write_entry(self.folder, {"n": 1}, NOW)
-        (path,) = self.folder.iterdir()
-        with path.open("a") as file:
-            file.write('{"time": "2026-\\n[]\\n')
-        write_entry(self.folder, {"n": 2}, NOW)
-        self.assertEqual(self.names(NOW, NOW), [1, 2])
+    def test_what_another_program_adds_hides_no_entry(self):
+        write_entry(self.path, {"n": 1}, NOW)
+        with self.path.open("a") as file:
+            file.write('[]\n{"time": "2026-\n{"n": 7, "x')
+        write_entry(self.path, {"n": 2, "x": "a\nb\u2028c"}, NOW)
+        self.assertEqual(self.names(NOW, NOW), [1, None, None, None, 2])
 
-    def test_a_new_day_deletes_what_is_too_old_and_nothing_else(self):
-        for days in (KEEP_DAYS + 1, KEEP_DAYS):
-            write_entry(self.folder, {"n": days}, NOW - timedelta(days=days))
-        mine = self.folder / "notes.txt"
-        mine.write_text("mine")
-        write_entry(self.folder, {"n": 0}, NOW)
-        long_ago = NOW - timedelta(days=99)
-        self.assertEqual(self.names(long_ago, NOW), [KEEP_DAYS, 0])
-        self.assertTrue(mine.exists())
+    def test_an_entry_is_on_disk_or_an_error(self):
+        full = Path("/dev/full")
+        for path in (self.path.with_name("none"), self.path.parent, full):
+            with self.subTest(path=path), self.assertRaises(LogError):
+                write_entry(path, {"n": 1}, NOW)
+
+    def test_a_file_that_could_be_changed_is_not_taken(self):
+        mock.patch.stopall()
+        with self.assertRaisesRegex(LogError, "not append-only"):
+            write_entry(self.path, {"n": 1}, NOW)
+        self.assertEqual(self.path.read_text(), "")
 
     def test_times_as_people_write_them(self):
         for text, time in (

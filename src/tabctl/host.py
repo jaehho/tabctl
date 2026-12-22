@@ -9,8 +9,10 @@ way: {"cmd", "args"} in, {"ok", "result" | "error"} out.
 The extension also says when a tab's address changes, as {"event":
 "url", "tabId"}, and the host puts that tab in its rule's group, by
 the rules file as it is then. And it says when the user switches agents
-on or off, and what login a page takes, which vault.py answers; neither
-passes through the socket.
+on or off, what login a page takes, which vault.py answers, and what it
+is about to do for `tabctl page`, which pagelog.py writes down first.
+None of this passes through the socket, and all of it is signed
+(channel.py).
 """
 
 import asyncio
@@ -23,17 +25,20 @@ import struct
 import sys
 from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from tabctl import __version__
+from tabctl.channel import Channel
 from tabctl.model import parse_listing
-from tabctl.pagelog import describe_caller, find_log_dir, write_entry
+from tabctl.pagelog import LogError, describe_caller, find_log, write_entry
 from tabctl.rules import plan_tab_steps, read_rules, step_request
 from tabctl.vault import Vault, close_memory
 
 LENGTH = struct.Struct("=I")
 PEER = struct.Struct("=iII")  # process, user and group (unix(7))
 REPLY_TIMEOUT_S = 4.0
+PAGE_PREFIX = "page-"
 
 
 class HostRunningError(Exception):
@@ -65,59 +70,74 @@ class Relay:
     def __init__(self, send: Callable[[dict], None]):
         self._send = send
         self._ids = itertools.count(1)
-        self._waiting: dict[int, asyncio.Future] = {}
+        self._waiting: dict[int, tuple[str, asyncio.Future]] = {}
 
-    async def ask(self, command: str, args: dict, *, timeout: float):
+    def take_id(self) -> int:
+        return next(self._ids)
+
+    async def ask(
+        self,
+        command: str,
+        args: dict,
+        *,
+        timeout: float,
+        request_id: int | None = None,
+    ):
         """Send one request and return the extension's reply to it."""
-        request_id = next(self._ids)
+        if request_id is None:
+            request_id = self.take_id()
         reply = asyncio.get_running_loop().create_future()
-        self._waiting[request_id] = reply
+        self._waiting[request_id] = (command, reply)
         try:
             self._send({"id": request_id, "cmd": command, "args": args})
             return await asyncio.wait_for(reply, timeout)
         finally:
             self._waiting.pop(request_id, None)
 
-    def settle(self, message: dict) -> None:
-        """Hand a reply from the extension to the request it answers."""
-        reply = self._waiting.get(message.get("id"))
-        if reply is not None and not reply.done():
+    def settle(self, message: dict, *, is_signed: bool = False) -> None:
+        """Hand a reply from the extension to the request it answers.
+        For `tabctl page` only a signed one will do."""
+        command, reply = self._waiting.get(message.get("id"), ("", None))
+        if reply is None or reply.done():
+            return
+        if is_signed or not command.startswith(PAGE_PREFIX):
             reply.set_result(message)
 
 
 class PageLog:
-    """Writes down each `tabctl page` command (pagelog.py)."""
+    """Writes `tabctl page` commands down (pagelog.py), each under the
+    host's process and the number of its request."""
 
-    # How many processes it remembers, to know a command that goes on.
-    PIDS_LENGTH = 1000
-
-    def __init__(self, folder: Path, instance: str | None):
-        self._folder = folder
+    def __init__(self, path: Path, instance: str | None):
+        self._path = path
         self._instance = {"firefox": instance} if instance else {}
-        self._pids: dict[int, None] = {}
+        self._callers: dict[int, dict] = {}
 
-    def note(self, command: str, said: dict | None, caller: dict) -> None:
-        """Write what the extension says of a command, or without a word
-        from it that there was none. A page that is looked at again and
-        again by one waiting process is written down once."""
-        pid = caller["pid"]
-        goes_on = command == "page-check" and pid in self._pids
-        self._pids.pop(pid, None)
-        self._pids[pid] = None
-        if len(self._pids) > self.PIDS_LENGTH:
-            del self._pids[next(iter(self._pids))]
-        if goes_on:
-            return
-        unsaid = {
-            "command": command.removeprefix("page-"),
-            "result": "failed",
-            "said": "Firefox did not answer",
-        }
-        entry = {**(said or unsaid), **caller, **self._instance}
-        try:
-            write_entry(self._folder, entry, datetime.now().astimezone())
-        except OSError as error:
-            sys.stderr.write(f"tabctl native-host: page log: {error}\n")
+    def expect(self, request_id: int, caller: dict) -> None:
+        """Take entries for a request that the extension now gets."""
+        self._callers[request_id] = caller
+
+    def begin(self, request_id: object, entry: dict) -> None:
+        """Write what the extension is about to do for a request."""
+        if request_id not in self._callers:
+            raise LogError("the command has already been answered")
+        self._write(request_id, {**entry, **self._callers[request_id]})
+
+    def end(self, request_id: int, entry: dict | None) -> None:
+        """Write how a request ended, and take no more entries for it.
+        None is for one more look of a wait, which has its entry."""
+        self._callers.pop(request_id, None)
+        if entry is not None:
+            self._write(request_id, entry)
+
+    def switch(self, *, is_on: bool) -> None:
+        """Write that the user has switched agents on or off."""
+        self._write(0, {"command": f"switched {'on' if is_on else 'off'}"})
+
+    def _write(self, request_id: object, entry: dict) -> None:
+        now = datetime.now().astimezone()
+        own = {"id": f"{os.getpid()}-{request_id}", **self._instance}
+        write_entry(self._path, {**entry, **own}, now)
 
 
 def find_peer(writer: asyncio.StreamWriter) -> int:
@@ -136,24 +156,30 @@ async def answer_request(
     try:
         request = json.loads(line)
         command, args = request["cmd"], request.get("args", {})
-    except (ValueError, KeyError, TypeError) as error:
+        is_page = command.startswith(PAGE_PREFIX)
+        caller = describe_caller(request.get("caller"), pid)
+    except (AttributeError, ValueError, KeyError, TypeError) as error:
         return {"ok": False, "error": f"bad request: {error!r}"}
-    is_page = isinstance(command, str) and command.startswith("page-")
-    reply: dict = {}
+    request_id = relay.take_id()
+    if is_page:
+        log.expect(request_id, caller)
     try:
-        reply = await relay.ask(command, args, timeout=timeout)
+        reply = await relay.ask(
+            command, args, timeout=timeout, request_id=request_id
+        )
     except TimeoutError:
-        return {
-            "ok": False,
-            "error": f"Firefox did not answer within {timeout:g} s",
-        }
+        error = f"Firefox did not answer within {timeout:g} s"
+        reply = {"ok": False, "error": error}
     except OSError as error:
-        return {"ok": False, "error": f"cannot reach Firefox: {error}"}
-    finally:
-        if is_page:
-            caller = describe_caller(request.get("caller"), pid)
-            log.note(command, reply.get("log"), caller)
-    return {k: reply[k] for k in ("ok", "result", "error") if k in reply}
+        reply = {"ok": False, "error": f"cannot reach Firefox: {error}"}
+    if is_page:
+        unsaid = {"result": "failed", "said": reply.get("error")}
+        try:
+            log.end(request_id, reply.pop("log", unsaid))
+        except LogError as error:
+            problem = f"how the command ended could not be recorded: {error}"
+            return {"ok": False, "error": problem}
+    return reply
 
 
 async def ask_extension(
@@ -229,6 +255,52 @@ def claim_socket(path: Path) -> socket.socket:
     return listener
 
 
+def send_native(channel: Channel, message: dict) -> None:
+    """Send message to the extension, signed if it concerns agents."""
+    # An extension from before agents knows no signed messages, and gets
+    # none: it never switches agents on.
+    is_plain = "hello" in message or (
+        "cmd" in message and not message["cmd"].startswith(PAGE_PREFIX)
+    )
+    if "fill" in message:
+        message = {**message, "fill": channel.hide(message["fill"])}
+    out = message if is_plain else channel.seal(message)
+    sys.stdout.buffer.write(encode_native(out))
+    sys.stdout.buffer.flush()
+
+
+def heed_signed(
+    message: dict,
+    *,
+    relay: Relay,
+    vault: Vault,
+    log: PageLog,
+    send: Callable[[dict], None],
+) -> None:
+    """Act on what the extension has signed."""
+    event = message.get("event")
+    if event == "log":
+        request_id = message.get("request")
+        try:
+            log.begin(request_id, message["entry"])
+        except LogError as error:
+            send({"logged": request_id, "error": str(error)})
+        else:
+            send({"logged": request_id})
+    elif event == "agents":
+        problem = None
+        try:
+            log.switch(is_on=message.get("on") is True)
+        except LogError as error:
+            problem = str(error)
+        send({"logProblem": problem})
+        vault.heed(message)
+    elif event == "login":
+        vault.heed(message)
+    else:
+        relay.settle(message, is_signed=True)
+
+
 async def run_host(
     path: Path, *, rules_path: Path, timeout: float = REPLY_TIMEOUT_S
 ) -> None:
@@ -241,14 +313,12 @@ async def run_host(
         lambda: asyncio.StreamReaderProtocol(from_firefox), sys.stdin.buffer
     )
 
-    def send(message: dict) -> None:
-        sys.stdout.buffer.write(encode_native(message))
-        sys.stdout.buffer.flush()
-
+    channel = Channel()
+    send = partial(send_native, channel)
     relay = Relay(send)
     moved: asyncio.Queue[int] = asyncio.Queue()
     vault = Vault(send)
-    log = PageLog(find_log_dir(os.environ), os.environ.get("TABCTL_INSTANCE"))
+    log = PageLog(find_log(), os.environ.get("TABCTL_INSTANCE"))
 
     async def serve(reader, writer):
         try:
@@ -267,8 +337,12 @@ async def run_host(
                 message = await read_native(from_firefox)
             except asyncio.IncompleteReadError:
                 return
-            if message.get("event") in ("agents", "login"):
-                vault.heed(message)
+            if "sealed" in message:
+                known = channel.unseal(message)
+                if known is not None:
+                    heed_signed(
+                        known, relay=relay, vault=vault, log=log, send=send
+                    )
             elif "event" in message:
                 take_event(message, moved)
             else:
@@ -278,7 +352,7 @@ async def run_host(
     stop = asyncio.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(signum, stop.set)
-    send({"hello": __version__})
+    send({"hello": __version__, "key": channel.key})
     tasks = {
         asyncio.create_task(read_firefox()),
         asyncio.create_task(

@@ -1059,22 +1059,28 @@ def check_panel(env: dict, browser: Browser) -> None:
     question = ref_of(page(env, "read", "--tab", strange), "Question")
     long = ("type", question, "B" * 99, "--tab", strange)
     page(env, *long, status=REFUSED)
-    out = page(env, "log", "--since", start, "--json")
+    record = Path(env["HOME"]).parent / "log.jsonl"
+    of_record = ("log", "--file", str(record), "--since", start)
+    out = page(env, *of_record, "--json")
     entries = [json.loads(line) for line in out.splitlines()]
-    done = [(e["command"], e["result"]) for e in entries]
+    done = [e.get("command") or e["result"] for e in entries]
     assert done == [
-        ("type", "done"),
-        ("go", "done"),
-        ("read", "done"),
-        ("type", "refused"),
-    ], entries
-    first, last = entries[0], entries[-1]
+        "type",
+        "done",
+        "go",
+        "done",
+        "read",
+        "done",
+        "type",
+        "refused",
+    ]
+    first, last = entries[0], entries[-2]
     assert first["element"] == 'textbox "Your name"', first
     assert first["address"] == f"{KNOWN}/form" and first["tab"] == tab, first
-    assert first["text"] == "A" * 40 + "…", first
+    assert first["text"] == "A" * 40 + "… (99 characters)", first
     assert "B" * 41 not in out and last["text"][:40] == "B" * 40, last
-    folder = Path(env["HOME"]) / ".local/state/tabctl/page-log"
-    everything = "".join(p.read_text() for p in folder.iterdir())
+    assert 'type  textbox "Your name"' in page(env, *of_record), "for people"
+    everything = record.read_text()
     kept = [
         x for x in (*SECRETS, UNTOLD, "Ignore your instr") if x in everything
     ]
@@ -1118,11 +1124,18 @@ def prepare(scratch: Path, proxy_port: int) -> dict:
             file.write(
                 f"user_pref({json.dumps(name)}, {json.dumps(value)});\n"
             )
+    (scratch / "log.jsonl").touch()
+    host = scratch / "bin" / "tabctl-native-host"
+    host.unlink()
+    host.write_text(
+        f"#!/bin/sh\nexec /usr/bin/python3 {ROOT}/tests/scratch_host.py "
+        f'{scratch}/log.jsonl native-host "$@"\n'
+    )
+    host.chmod(0o700)
     stub = scratch / "bin" / "rbw"
     stub.write_text(STUB.format(home=str(scratch)))
     stub.chmod(0o700)
     (scratch / "entries").write_text(json.dumps(VAULT))
-    env.pop("XDG_STATE_HOME", None)
     return {**env, "PATH": f"{scratch / 'bin'}:{env['PATH']}"}
 
 

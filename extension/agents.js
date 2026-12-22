@@ -28,6 +28,10 @@ const LOG_LENGTH = 1000;
 const REFUSED_LENGTH = 100;
 
 let isOn = false;
+// Why agents were switched off, if the user did not do it.
+let stopped = null;
+// Why nothing can be written to the record, and so nothing done.
+let logProblem = null;
 let switchedAt = 0;
 
 // The tabs agents have worked in since they were switched on, by tab id: {
@@ -73,11 +77,11 @@ async function switchOn() {
   switchedAt = 0;
   isOn = true;
   vault = { state: "loading" };
-  if (!tellHost({ event: "agents", on: true })) {
-    vault = {
-      state: "failed",
-      reason: "tabctl's native host was not running when agents were switched on",
-    };
+  stopped = null;
+  logProblem = null;
+  if (!tellHost({ event: "agents", on: true }, { isSigned: true })) {
+    logProblem = "tabctl's command on this computer is not running or too old";
+    vault = { state: "failed", reason: logProblem };
   }
   setTimeout(() => {
     if (vault.state === "loading" && !vault.isBegun) {
@@ -100,7 +104,7 @@ function switchOff() {
   familiar.clear();
   loginSites = new Set();
   vault = { state: "off" };
-  tellHost({ event: "agents", on: false });
+  tellHost({ event: "agents", on: false }, { isSigned: true });
   showState();
 }
 
@@ -152,19 +156,134 @@ function showActing() {
 // down.
 const TYPED_LIMIT = 40;
 const SAID_LIMIT = 300;
+const ADDRESS_LIMIT = 2000;
+// How long the host may take to write an entry.
+const LOG_TIMEOUT_MS = 2000;
+// A wait looks at the page again and again: one entry for as long as the
+// looks come this close together, and a new one now and then.
+const LOOK_GAP_MS = 5000;
+const LOOK_ENTRY_MS = 60000;
 
+// Says how much is left out: a long address may carry something away.
 const shorten = (text, limit) =>
-  text.length > limit ? `${text.slice(0, limit)}…` : text;
+  text.length > limit
+    ? `${text.slice(0, limit)}… (${text.length} characters)`
+    : text;
 
-// Runs the handler of a `tabctl page` command and answers {result or error,
-// log}. The log is what the host writes to disk (src/tabctl/pagelog.py); the
-// panel shows the same record, with the text around an element, which is the
-// page's and stays off the disk. A handler adds to `record` what only it
-// knows: {address, to, element, around, effect, text, said}.
-async function recorded(command, handler, args) {
-  const record = { at: Date.now(), command, tabId: args.tabId ?? null };
+// For the record and the panel: a page's or an agent's words on one line,
+// without characters that cannot be seen and without filled-in passwords.
+const clean = (words, limit = SAID_LIMIT) =>
+  words &&
+  shorten(
+    withoutSecrets(String(words), null)
+      .replace(/[\p{Cc}\p{Z}]+/gu, " ")
+      .replace(/[\p{C}]/gu, ""),
+    limit,
+  );
+
+const waitingEntries = new Map();
+
+const compact = (entry) =>
+  Object.fromEntries(
+    Object.entries(entry).filter(([, value]) => value || value === 0),
+  );
+
+// Has the host write to disk what is about to be done, and throws if it is
+// not known to be written.
+async function writeFirst(request, entry) {
+  let timer;
+  const answer = await new Promise((resolve) => {
+    waitingEntries.set(request, resolve);
+    timer = setTimeout(resolve, LOG_TIMEOUT_MS, { error: "no answer" });
+    if (!tellHost({ event: "log", request, entry }, { isSigned: true })) {
+      resolve({ error: "tabctl's native host is gone" });
+    }
+  });
+  clearTimeout(timer);
+  waitingEntries.delete(request);
+  logProblem = answer.error ?? null;
+  if (answer.error) {
+    throw new Error(
+      `not done, since it cannot be written to the record: ${answer.error}`,
+    );
+  }
+}
+
+// What a command asks for. A look at the page tells the element's name, and
+// whether what is typed there may be written down.
+async function describeRequest(command, args) {
+  const { tabId = null, url, kind, key, ref, text, option, user, to } = args;
+  const record = {
+    at: Date.now(),
+    command: command === "act" ? String(kind) : command,
+    tabId,
+    to: url ?? to,
+    key: key ?? option ?? user,
+    text: kind === "type" ? null : text,
+  };
+  if (!isOn || tabId === null) {
+    return record;
+  }
+  try {
+    const opened = await enterTab(tabId, record);
+    if (ref) {
+      const { result } = await callPage(opened, "look", { ref });
+      record.element = result?.element;
+      record.isSecret = result?.isSecret;
+    }
+  } catch (error) {
+    // The handler meets the same problem, and reports it.
+    record.said = String(error.message ?? error);
+  }
+  if (kind === "type") {
+    record.text = record.element && !record.isSecret ? String(text) : null;
+  }
+  return record;
+}
+
+const toEntry = ({ command, tabId, address, to, element, key, text }) =>
+  compact({
+    command: clean(command),
+    tab: tabId,
+    address: clean(address, ADDRESS_LIMIT),
+    to: clean(to, ADDRESS_LIMIT),
+    element: clean(element),
+    key: clean(key),
+    text: clean(text, TYPED_LIMIT),
+  });
+
+// The last look of a wait: {what, at, writtenAt}.
+let lastLook = null;
+
+function isSameLook(command, { tabId, address, text, at }) {
+  if (command !== "check") {
+    return false;
+  }
+  const what = JSON.stringify([tabId, address, text]);
+  const goesOn =
+    lastLook?.what === what &&
+    at - lastLook.at < LOOK_GAP_MS &&
+    at - lastLook.writtenAt < LOOK_ENTRY_MS;
+  lastLook = { what, at, writtenAt: goesOn ? lastLook.writtenAt : at };
+  return goesOn;
+}
+
+// Runs the handler of a `tabctl page` command, once the host has written it
+// down, and answers {result or error, log}: the host writes the log too,
+// which is how it ended. The panel shows the same record, with the text
+// around an element, which is the page's and stays off the disk. A handler
+// adds to `record` what only it knows: {to, element, around, effect, text,
+// said}.
+async function recorded(request, command, handler, args) {
+  const record = await describeRequest(command, args);
+  record.request = request;
+  const goesOn = isSameLook(command, record);
   let answer;
   try {
+    if (!goesOn) {
+      await writeFirst(request, toEntry(record));
+    }
+    record.said = null;
     answer = { result: await handler(args, record) };
     record.result = "done";
   } catch (error) {
@@ -174,41 +293,32 @@ async function recorded(command, handler, args) {
     record.said = message;
     record.element ??= error.element;
   }
-  const { address = "", to, element, around = "", effect, text, said } = record;
-  const clean = (words) =>
-    words && shorten(withoutSecrets(String(words), null), SAID_LIMIT);
+  const { address, to, element, around, effect, result, said } = record;
   if (isOn && !["check", "list"].includes(command)) {
     log.push({
-      ...record,
-      text: null,
-      address: clean(address),
-      to: clean(to),
-      site: siteOf(address || to || ""),
-      element: clean(element),
-      around: clean(around),
+      ...toEntry(record),
+      at: record.at,
+      tabId: record.tabId,
+      site: clean(siteOf(address || to || "")),
+      around: clean(around) ?? "",
       said: clean(said),
+      effect,
+      result,
+      text: null,
     });
     log.splice(0, log.length - LOG_LENGTH);
     showActing();
   }
-  const written = {
-    command,
+  const { to: goal, element: name } = toEntry({ to, element });
+  const ended = {
     tab: record.tabId,
-    address: clean(address),
-    to: clean(to),
-    element: clean(element),
+    result,
     effect,
-    // Cut only once a password in it is out, or half of one could stay.
-    text: text && shorten(withoutSecrets(text, null), TYPED_LIMIT),
-    result: record.result,
+    element: name,
+    to: goal,
     said: clean(said),
   };
-  return {
-    ...answer,
-    log: Object.fromEntries(
-      Object.entries(written).filter(([, value]) => value || value === 0),
-    ),
-  };
+  return { ...answer, log: goesOn ? null : compact(ended) };
 }
 
 // Pages cannot send messages here, but the extension's own script in a
@@ -221,6 +331,8 @@ browser.runtime.onMessage.addListener((message, sender) => {
   const answers = {
     state: async () => ({
       isOn,
+      stopped,
+      logProblem,
       vault,
       access: ACCESS,
       log: log.toReversed(),
@@ -735,8 +847,8 @@ const JUDGE_TURNS = 3;
 
 // Throws, on a site that the user has not used, when an action would send
 // something there.
-async function judgeAct({ tab, ...opened }, request, record) {
-  const { kind, key, ref = "", text = "", option = "" } = request;
+async function judgeAct({ tab }, request, record) {
+  const { kind, key, text = "", option = "" } = request;
   const isSending =
     ["type", "select"].includes(kind) || (kind === "press" && key === "Enter");
   if (
@@ -746,16 +858,10 @@ async function judgeAct({ tab, ...opened }, request, record) {
   ) {
     return;
   }
-  const page = { tab, ...opened };
-  const { result } = ref ? await callPage(page, "look", { ref }) : {};
-  record.element = result?.element;
-  if (result?.isSecret) {
+  if (record.isSecret) {
     throw new Error(
-      `${result.element} takes a password, card or code, which agents do not type`,
+      `${record.element} takes a password, card or code, which agents do not type`,
     );
-  }
-  if (kind === "type") {
-    record.text = String(text);
   }
   const sayWith = (words) =>
     ({
@@ -775,7 +881,6 @@ async function actOnPage({ tabId, ...request }, record) {
   return alone(opened, async () => {
     const { tab, entry } = opened;
     const { kind, key = "", ref = "", text = "" } = request;
-    record.command = String(kind);
     await judgeAct(opened, request, record);
     if (kind === "type") {
       noteWritten(text);
@@ -791,8 +896,9 @@ async function actOnPage({ tabId, ...request }, record) {
         break;
       }
       const { to, by } = result.leaves;
-      Object.assign(record, { to, element: result.element });
+      Object.assign(record, { to, element: result.element ?? record.element });
       await judgeWay(to, by);
+      await writeFirst(record.request, toEntry(record));
       cleared = to;
     }
     if (result?.leaves) {
@@ -805,10 +911,8 @@ async function actOnPage({ tabId, ...request }, record) {
       done,
       changed: true,
     };
-    Object.assign(record, { element, around, effect, to, said: told.done });
-    if (kind === "type") {
-      record.text = String(text);
-    }
+    Object.assign(record, { around, effect, to, said: told.done });
+    record.element = element ?? record.element;
     if (holds) {
       noteWritten(holds, { isTyped: false });
     }
@@ -880,8 +984,16 @@ const VAULT_PROBLEMS = {
 let lastLoginId = 0;
 const waitingLogins = new Map();
 
-// background.js calls this with what the host says of its logins.
-function heedVault(message) {
+// background.js calls this with what the host says for itself.
+function heedHost(message) {
+  if (message.logged !== undefined) {
+    waitingEntries.get(message.logged)?.(message);
+    return;
+  }
+  if (message.logProblem !== undefined) {
+    logProblem = message.logProblem;
+    return;
+  }
   if (message.vault) {
     const { hosts = [], ...told } = message.vault;
     if (isOn) {
@@ -894,11 +1006,12 @@ function heedVault(message) {
   waitingLogins.get(message.login)?.(message);
 }
 
-// The host is gone, and with it the logins it held in memory.
-function loseVault() {
+// The host is gone, and with it the logins it held in memory. Whatever
+// answers next in its place, the user decides whether agents go on.
+function loseHost() {
   if (isOn) {
-    vault = { state: "off" };
-    loginSites = new Set();
+    switchOff();
+    stopped = "tabctl's native host stopped, so agents were switched off.";
   }
 }
 
@@ -916,7 +1029,7 @@ async function askVault(question) {
   const answer = await new Promise((resolve) => {
     waitingLogins.set(id, resolve);
     timer = setTimeout(resolve, VAULT_TIMEOUT_MS, { error: "no answer" });
-    tellHost({ event: "login", id, ...question });
+    tellHost({ event: "login", id, ...question }, { isSigned: true });
   });
   clearTimeout(timer);
   waitingLogins.delete(id);
@@ -989,6 +1102,7 @@ async function logIn({ tabId, user = null }, record) {
     }
     const { wants, to } = form;
     record.to = to;
+    await writeFirst(record.request, toEntry(record));
     // A form may leave everything to the page's own script.
     const isFine =
       to === null ||

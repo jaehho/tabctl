@@ -6,7 +6,6 @@ A stub stands in for rbw, so no real vault is asked or unlocked.
 import json
 import os
 import socket
-import subprocess
 import tempfile
 import time
 import unittest
@@ -21,7 +20,7 @@ from tabctl.vault import (
     parse_place,
     pick_login,
 )
-from tests.test_host import SRC, read_frame, send_frame
+from tests.scratch_host import ScratchHost, read_frame
 
 NEVER = 5
 SECRETS = ("pw-shop-1", "pw-bank-Ann", "pw-bank-Bob", "JBSWY3DPEHPK3PXP")
@@ -196,38 +195,34 @@ class HostVault(unittest.TestCase):
         stub.write_text(STUB.format(home=str(self.home)))
         stub.chmod(0o700)
 
-    def start_host(self, path: str | None = None) -> subprocess.Popen:
-        host = subprocess.Popen(
-            ["/usr/bin/python3", "-m", "tabctl", "native-host"],
-            env={
-                **os.environ,
-                "PATH": path or f"{self.home}:{os.environ['PATH']}",
-                "XDG_RUNTIME_DIR": str(self.home),
-                "XDG_CONFIG_HOME": str(self.home),
-                "XDG_STATE_HOME": str(self.home),
-                "PYTHONPATH": str(SRC),
-            },
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+    def start_host(self, path: str | None = None) -> ScratchHost:
+        env = {
+            **os.environ,
+            "PATH": path or f"{self.home}:{os.environ['PATH']}",
+            "XDG_RUNTIME_DIR": str(self.home),
+            "XDG_CONFIG_HOME": str(self.home),
+        }
+        log = self.home / "log.jsonl"
+        log.touch()
+        host = ScratchHost(log, env, python="/usr/bin/python3")
         self.addCleanup(host.__exit__, None, None, None)
         self.addCleanup(host.kill)
-        self.assertIn("hello", read_frame(host.stdout))
+        self.assertIn("hello", host.hear())
         return host
 
     def switch(self, host, *, on: bool = True) -> dict:
         """What the host says of its logins once they are read."""
-        send_frame(host, {"event": "agents", "on": on})
+        host.say({"event": "agents", "on": on})
         if not on:
             return {}
-        self.assertEqual(read_frame(host.stdout)["vault"]["state"], "loading")
-        return read_frame(host.stdout)["vault"]
+        self.assertEqual(host.hear(), {"logProblem": None})
+        self.assertEqual(host.hear()["vault"]["state"], "loading")
+        return host.hear()["vault"]
 
     def ask(self, host, origin, *wants, user=None) -> dict:
         question = {"id": 7, "origin": origin, "user": user, "wants": wants}
-        send_frame(host, {"event": "login", **question})
-        answer = read_frame(host.stdout)
+        host.say({"event": "login", **question})
+        answer = host.hear()
         self.assertEqual(answer.pop("login"), 7)
         return answer
 
@@ -286,17 +281,18 @@ class HostVault(unittest.TestCase):
         vault = self.switch(self.start_host(path="/nonexistent"))
         self.assertIn("rbw, the Bitwarden client", vault["reason"])
 
-    def start_asking(self) -> subprocess.Popen:
+    def start_asking(self) -> ScratchHost:
         """A host whose rbw is asking for the master password."""
         (self.home / "asking").touch()
         host = self.start_host()
-        send_frame(host, {"event": "agents", "on": True})
-        read_frame(host.stdout)
+        host.say({"event": "agents", "on": True})
+        host.hear()
+        host.hear()
         self.wait_until(lambda: "unlock" in self.calls())
         return host
 
     def test_switching_off_while_he_is_asked_locks_rbw(self):
-        send_frame(self.start_asking(), {"event": "agents", "on": False})
+        self.start_asking().say({"event": "agents", "on": False})
         self.wait_until(lambda: "lock" in self.calls())
 
     def test_firefox_ending_while_he_is_asked_locks_rbw(self):
@@ -320,8 +316,31 @@ class HostVault(unittest.TestCase):
                 "cmd": "x",
             }
             cli.sendall(json.dumps(line).encode() + b"\n")
-            request = read_frame(host.stdout)
+            request = host.hear()
         self.assertEqual(request.keys(), {"id", "cmd", "args"})
+
+    def test_a_password_is_hidden_in_the_pipe(self):
+        host = self.start_host()
+        self.switch(host)
+        host.say(
+            {
+                "event": "login",
+                "id": 1,
+                "origin": "https://bank.example",
+                "user": "Ann",
+                "wants": ["password"],
+            }
+        )
+        raw = json.dumps(read_frame(host.stdout))
+        self.assertIn("hidden", raw)
+        self.assertFalse(any(s in raw for s in SECRETS), raw)
+
+    def test_an_unsigned_question_gets_no_login(self):
+        host = self.start_host()
+        host.say_plain({"event": "agents", "on": True})
+        host.stdin.close()
+        self.assertEqual(host.wait(10), 0)
+        self.assertEqual(self.calls(), [])
 
     def test_no_password_in_the_error_output(self):
         host = self.start_host()

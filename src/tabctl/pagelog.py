@@ -1,58 +1,67 @@
 """The record of what agents did with `tabctl page`, on disk.
 
-The native host writes one JSON object per command and line, in a file
-per day that only the user can read, and deletes files after KEEP_DAYS.
-What is in an entry the extension decides (recorded, in
-extension/agents.js), which knows what is secret: no page text, at most
-the start of what was typed, and nothing from a password, card or code
-field or a login. It is for reading afterwards: it stops nothing, and
-any program that runs as the user can change it.
+The native host adds a line of JSON before each command is carried out
+and one with its result, and a command whose line cannot be written is
+not carried out (PageLog, in host.py, and recorded, in
+extension/agents.js). The file belongs to the user but is append-only,
+which only root can set or undo (chattr(1)): a program that runs as the
+user can add lines, forged ones too, but not change or remove any. So
+nothing here deletes old entries; README.md says how the user does.
 """
 
+import fcntl
 import json
 import os
+import pwd
 import re
-from collections.abc import Iterator, Mapping
-from datetime import date, datetime, timedelta
+import struct
+from collections.abc import Iterator
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from tabctl.stale import UNIT_SECONDS, parse_age
 
-KEEP_DAYS = 30
-FILE_NAME = re.compile(r"(\d{4}-\d\d-\d\d)\.jsonl")
+# Not taken from the environment, which a program of the user can set.
+LOG_DIR = Path("/var/log/tabctl")
+# From linux/fs.h.
+FS_IOC_GETFLAGS = 0x80086601
+FS_APPEND_FL = 0x20
 # What a program says of itself is cut, since it could say anything.
 CALLER_LIMIT = 200
 
 
-def find_log_dir(environ: Mapping[str, str]) -> Path:
-    state = environ.get("XDG_STATE_HOME")
-    home = Path(state) if state else Path.home() / ".local" / "state"
-    return home / "tabctl" / "page-log"
+class LogError(Exception):
+    """An entry cannot be written."""
 
 
-def list_files(folder: Path) -> list[tuple[date, Path]]:
-    """The log's files and their days, oldest first."""
-    if not folder.is_dir():
-        return []
-    named = ((FILE_NAME.fullmatch(p.name), p) for p in folder.iterdir())
-    return sorted((date.fromisoformat(m[1]), p) for m, p in named if m)
+def find_log() -> Path:
+    return LOG_DIR / f"{pwd.getpwuid(os.getuid()).pw_name}.jsonl"
 
 
-def write_entry(folder: Path, entry: dict, now: datetime) -> None:
-    """Add an entry to the file of the day; a new day's first one also
-    deletes the files that are too old."""
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = folder / f"{now.date().isoformat()}.jsonl"
-    if not path.exists():
-        for day, old in list_files(folder):
-            if day < now.date() - timedelta(days=KEEP_DAYS):
-                old.unlink(missing_ok=True)
-    line = {"time": now.isoformat(timespec="seconds"), **entry}
-    file = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+def is_append_only(file: int) -> bool:
+    flags = fcntl.ioctl(file, FS_IOC_GETFLAGS, bytes(struct.calcsize("l")))
+    return bool(struct.unpack("l", flags)[0] & FS_APPEND_FL)
+
+
+def write_entry(path: Path, entry: dict, now: datetime) -> None:
+    """Add an entry; LogError if it is not in the file afterwards."""
+    time = now.isoformat(timespec="milliseconds")
+    line = json.dumps({**entry, "time": time})
+    # A line of its own even after one that a program left unfinished.
+    data = f"\n{line}\n".encode()
     try:
-        os.write(file, json.dumps(line, ensure_ascii=False).encode() + b"\n")
-    finally:
-        os.close(file)
+        file = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+        try:
+            if not is_append_only(file):
+                raise LogError(f"{path} is not append-only (see README.md)")
+            if os.write(file, data) != len(data):
+                raise LogError(f"{path} took only a part of an entry")
+        finally:
+            os.close(file)
+    except FileNotFoundError:
+        raise LogError(f"{path} is not set up yet (see README.md)") from None
+    except OSError as error:
+        raise LogError(str(error)) from None
 
 
 def describe_caller(told: object, pid: int) -> dict:
@@ -86,19 +95,20 @@ def parse_time(text: str, now: datetime) -> datetime:
 
 
 def read_entries(
-    folder: Path, since: datetime, until: datetime
-) -> Iterator[dict]:
-    """The entries from `since` to `until`, oldest first. A line that is
-    broken, such as one that a full disk cut off, is left out."""
-    for day, path in list_files(folder):
-        if not since.date() <= day <= until.date():
-            continue
-        for line in path.read_text(errors="replace").splitlines():
+    path: Path, since: datetime, until: datetime
+) -> Iterator[dict | None]:
+    """The entries from `since` to `until` in the file's order, and None
+    for each line that is not an entry."""
+    with path.open(encoding="utf-8", errors="replace", newline="\n") as file:
+        for line in file:
+            if not line.strip():
+                continue
             try:
                 entry = json.loads(line)
                 at = datetime.fromisoformat(entry["time"])
+                is_wanted = since <= at <= until
             except (ValueError, KeyError, TypeError):
+                yield None
                 continue
-            # The entries' times have no fractions of a second.
-            if since.replace(microsecond=0) <= at <= until:
+            if is_wanted:
                 yield entry

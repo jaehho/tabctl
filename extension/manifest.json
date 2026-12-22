@@ -28,7 +28,7 @@
     }
   },
   "background": {
-    "scripts": ["agents.js", "background.js"]
+    "scripts": ["channel.js", "agents.js", "background.js"]
   },
   "optional_permissions": ["history"]
 }

@@ -157,7 +157,11 @@ async function show() {
   ({ access, isOn } = state);
   part("lead").textContent = isOn
     ? "Agents may read and act in all your tabs."
-    : "Agents are switched off.";
+    : (state.stopped ?? "Agents are switched off.");
+  part("problem").textContent =
+    isOn && state.logProblem
+      ? `Agents can do nothing: their record cannot be written (${state.logProblem}).`
+      : "";
   part("switch").textContent = isOn ? "Switch off" : "Switch on";
   part("switch").disabled = false;
   showVault(state);
