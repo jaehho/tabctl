@@ -253,10 +253,10 @@ def describe_question(question: dict) -> str:
 def describe_held(held: dict) -> str:
     return (
         f"{describe_question(held)}\n"
-        "It has not been done. Tell the user what you want to do and why, "
-        "and to click tabctl's button (now a \"?\") in Firefox's toolbar on "
-        "that tab and choose Allow or Refuse. Then: tabctl page wait "
-        "--answer --timeout 100"
+        "It is held until they answer. Tell the user what you want to do "
+        "and why, and to click tabctl's button (now a \"?\") in Firefox's "
+        "toolbar on that tab and choose Allow or Refuse. Then: tabctl page "
+        "wait --answer --timeout 100"
     )
 
 
@@ -426,7 +426,8 @@ def wait_for_page(args: argparse.Namespace, ask: Ask) -> int:
 
     def done(now: dict, before: dict | None) -> bool:
         if args.answer:
-            return now["question"] is None
+            running = (now["answer"] or {}).get("running")
+            return now["question"] is None and not running
         if args.url is not None:
             return fnmatchcase(now["url"], args.url)
         if not now["access"]:
@@ -464,6 +465,8 @@ def report_answer(args: argparse.Namespace, state: dict) -> int:
     answer = state["answer"]
     if answer is None:
         return report(args, state, "nothing waits for the user")
+    if answer.get("running"):
+        raise TabctlError("allowed, and still being done: wait again")
     if not answer["allowed"]:
         raise TabctlError("the user refused it: do not try it another way")
     result = answer.get("result") or {}

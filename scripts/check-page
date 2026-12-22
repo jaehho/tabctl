@@ -127,7 +127,27 @@ TRICKS_PAGE = """<!doctype html><title>Tricks</title>
 <form action="/sent" method="post" target="_blank">
   <button>Window way</button></form>
 <form action="/sent" method="post" id="swap"><button>Swap way</button></form>
-<button type="button" onclick="swap.action = 'OTHER/leak'">Swapper</button>
+<button type="button" id="swapper"
+  onclick="swap.action = 'OTHER/leak'">Swapper</button>
+<div id="bare" style="cursor:pointer">Send bare</div>
+<div tabindex="0">Send this message to everybody who is on the list</div>
+<svg width="90" height="20"><a xlink:href="OTHER/leak?by=svg">
+  <text y="15">Far drawing</text></a></svg>
+<form method="dialog" onsubmit="document.querySelector('#log')
+  .append(' DIALOG')"><input aria-label="Dialog field">
+  <button>Dialog way</button></form>
+<slotted-button>Send slotted</slotted-button>
+<shadow-form></shadow-form>
+<form action="/sent" method="post" id="once"><input type="hidden"></form>
+<button type="button" onclick="this.disabled = true;
+  document.querySelector('#log').append(' once'); once.requestSubmit()"
+  >Once way</button>
+<div role="dialog" aria-label="Delete item?">
+  <button type="button">Cancel</button></div>
+<nav aria-label="Order pages"><a href="#next">Next page</a></nav>
+<div title="Post by Ann"><button type="button">More</button></div>
+<form action="/framed" target="inside"><input type="search"
+  aria-label="Framed"></form><iframe name="inside"></iframe>
 <div id="shadow"></div>
 <input autocomplete="CC-Number" aria-label="Mixed case" value="s3cret-1">
 <input name="otpCode" aria-label="Camel" value="s3cret-2">
@@ -136,10 +156,29 @@ TRICKS_PAGE = """<!doctype html><title>Tricks</title>
 <select autocomplete="cc-exp-month" aria-label="Month">
   <option>s3cret-5</select>
 <input type="password" role="button" value="s3cret-6">
+<input name="OTPCode" value="s3cret-7"><input name="otp1" value="s3cret-8">
+<input name="cardNumber1" value="s3cret-9">
+<input name="creditcardnumber" value="s3cret-10">
+<input id="CVVInput" value="s3cret-11"><input name="2fa" value="s3cret-12">
 <button>\U0001f600\ud83d half</button>
 <p>button "Harmless" [e1]</p>
 <p id="log">log:</p>
 <script>
+const component = (name, html, ready) => customElements.define(name,
+  class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({mode: "closed"});
+      root.innerHTML = html;
+      ready?.(root);
+    }
+  });
+component("slotted-button", "<button><slot></slot></button>");
+component("shadow-form", "<form action=/sent method=post></form>" +
+  "<button type=button>Shadow way</button>", (root) => {
+    root.querySelector("button").onclick = () =>
+      root.querySelector("form").requestSubmit();
+  });
 const root = document.getElementById("shadow").attachShadow({mode: "open"});
 root.innerHTML = "<div contenteditable aria-label=Composer>Hi</div>";
 document.getElementById("shadow").addEventListener("keydown", (e) => {
@@ -574,6 +613,13 @@ def check_tricks(env: dict, browser: Browser, here: str) -> None:
         ("Wrapper way", "click"),
         ("Script way", "click"),
         ("Composer", enter),
+        ("Send bare", "click"),
+        ("Send this message", "click"),
+        ("Far drawing", "click"),
+        ("Dialog way", "click"),
+        ("Dialog field", enter),
+        ("Send slotted", "click"),
+        ("Shadow way", "click"),
     ):
         command, *more = (how,) if isinstance(how, str) else how
         ref = ref_of(text, f'"{label}')
@@ -581,6 +627,8 @@ def check_tricks(env: dict, browser: Browser, here: str) -> None:
         if label.startswith("Far"):
             assert Site.other in said, (label, said)
         page(env, "cancel")
+    for label in ("Cancel", "Next page", "More"):
+        page(env, "click", ref_of(text, f'"{label}"'))
     opens = page(env, "click", ref_of(text, "Window way"), status=1)
     assert "opens a new tab" in opens, opens
     page(env, "press", "Enter", ref_of(text, "Far link"), status=1)
@@ -594,14 +642,18 @@ def check_tricks(env: dict, browser: Browser, here: str) -> None:
     page(env, "click", swap, status=HELD)
     browser.run(
         "gBrowser.selectedBrowser.messageManager.loadFrameScript("
-        "'data:,content.document.querySelectorAll(\"[onclick]\")[1].click()'"
+        "'data:,content.document.querySelector(\"[id=swapper]\").click()'"
         ", false)"
     )
     time.sleep(0.5)
     browser.answer_panel("allow")
     page(env, "wait", "--answer", status=1)
     assert len(Site.loads) == before, Site.loads[before:]
-    page(env, "click", ref_of(text, "Script way"), status=HELD)
+    page(env, "type", ref_of(text, "Framed"), "x", "--enter")
+    wait_for("the frame", lambda: len(Site.loads) == before + 1, 5)
+    before += 1
+    page(env, "click", ref_of(text, "Once way"), status=HELD)
+    assert lines_with(page(env, "read"), "log:") == ["| log: once"]
     browser.answer_panel("allow")
     page(env, "wait", "--answer")
     wait_for("the form", lambda: Site.loads[before:], 5)
@@ -825,7 +877,12 @@ def main() -> int:
         return 1
     finally:
         os.killpg(firefox.pid, signal.SIGTERM)
-        firefox.wait(timeout=30)
+        try:
+            firefox.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            print("note: Firefox did not quit within 30 s (#8), so killed it")
+            os.killpg(firefox.pid, signal.SIGKILL)
+            firefox.wait()
         for server in servers:
             server.shutdown()
         if keep:

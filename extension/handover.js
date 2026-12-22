@@ -26,7 +26,8 @@ const ALLOW_MS = 60000;
 //   seen: the fingerprint of the page as last read,
 //   question: what waits for the user's answer, or null; allowedAt is when
 //     they pressed Allow on it,
-//   answer: {id, allowed, result} for the question answered last, or null }
+//   answer: {id, allowed, result} for the question answered last, or null;
+//     running while what they allowed is still being done }
 const handed = new Map();
 let lastQuestionId = 0;
 
@@ -390,6 +391,7 @@ async function settle(tabId) {
     return;
   }
   entry.question = null;
+  entry.answer = { id: question.id, allowed: true, running: true };
   let result = null;
   if (question.origin) {
     entry.origins.add(question.origin);
