@@ -292,6 +292,8 @@ def describe_act(result: dict) -> str:
         )
     if "url" in result:
         lines.append(describe_place(result))
+    if result.get("note"):
+        lines.append(clean_text(result["note"]))
     question = result.get("question")
     if question:
         lines.append(describe_question(question))
@@ -331,6 +333,8 @@ def read_page(args: argparse.Namespace, ask: Ask) -> int:
             f"\n{left_out} more lines: `--all | grep` finds one, "
             "`--controls` leaves out the text"
         )
+    if page["note"]:
+        fenced += f"\n{clean_text(page['note'])}"
     if page["question"]:
         fenced += f"\n{describe_question(page['question'])}"
     return report(args, page, fenced)
@@ -423,17 +427,21 @@ def is_settled(now: dict, before: dict | None) -> bool:
 
 def wait_for_page(args: argparse.Namespace, ask: Ask) -> int:
     request = {"tabId": args.tab, "text": args.text or args.gone}
+    asked = None
 
     def done(now: dict, before: dict | None) -> bool:
+        nonlocal asked
         if args.answer:
+            question = now["question"]
+            asked = asked or question
             running = (now["answer"] or {}).get("running")
-            return now["question"] is None and not running
+            if question:
+                return question["id"] != asked["id"]
+            return not running
         if args.url is not None:
             return fnmatchcase(now["url"], args.url)
-        if not now["access"]:
-            return True
-        if args.text is not None:
-            return now["found"]
+        if not now["access"] or args.text is not None:
+            return not now["access"] or now["found"]
         if args.gone is not None:
             return not now["found"] and now["fingerprint"] is not None
         return is_settled(now, before)
@@ -453,7 +461,8 @@ def wait_for_page(args: argparse.Namespace, ask: Ask) -> int:
 
 def report_answer(args: argparse.Namespace, state: dict) -> int:
     if state["question"]:
-        if args.json:
+        if args.json or not state.get("timedOut"):
+            # What the user allowed has led to another question.
             return report(args, {**state, "held": state["question"]}, "")
         print(
             f"no answer within {args.timeout:g} s; still "
@@ -472,7 +481,8 @@ def report_answer(args: argparse.Namespace, state: dict) -> int:
     result = answer.get("result") or {}
     if "error" in result:
         raise TabctlError(f"allowed, but: {clean_text(result['error'])}")
-    text = describe_act({"done": "allowed", **result, "url": state["url"]})
+    done = {"done": "allowed", "note": state["note"], **result}
+    text = describe_act({**done, "url": state["url"]})
     return report(args, state, text)
 
 

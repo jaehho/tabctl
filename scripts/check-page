@@ -6,8 +6,8 @@ user's part, clicking the toolbar button and answering Firefox's prompt
 and tabctl's panel, is done in Firefox's own windows through Marionette,
 which this scratch Firefox is started with for that alone.
 
-Usage: scripts/check-page [--keep] [page | tab]   (one part only; --keep
-leaves the scratch dir)
+Usage: scripts/check-page [--keep] [page | tab | ways]
+(one part only; --keep leaves the scratch dir)
 """
 
 import http.server
@@ -208,6 +208,220 @@ PANEL_IS_OPEN = (
 )
 
 
+# Controls by name, as sites write them, each with its command.
+# Those in HELD_WAYS send, delete or leave the site, by all kinds of
+# means; those in FREE_WAYS look like it and do not.
+CLICK = ("click",)
+ENTER = ("type", "x", "--enter")
+FAR = "OTHER/leak"
+HELD_WAYS = {
+    "Math far": (
+        CLICK,
+        f'<math><mtext href="{FAR}">Math far</mtext></math>',
+    ),
+    "Location far": (
+        CLICK,
+        f"""<button onclick="location.href = '{FAR}'">Location far</button>""",
+    ),
+    "Rewritten far": (
+        CLICK,
+        f"""<a href="/second" onmousedown="this.href = '{FAR}'"
+        >Rewritten far</a>""",
+    ),
+    "Component far": (
+        CLICK,
+        """<far-form></far-form><button onclick="document.querySelector(
+        'far-form').send()">Component far</button>""",
+    ),
+    "Nested way": (CLICK, "<outer-form></outer-form>"),
+    "Frame far": (
+        CLICK,
+        """<iframe id="inner" src="/inner"></iframe><button onclick=
+        "inner.contentDocument.forms[0].requestSubmit()">Frame far</button>""",
+    ),
+    "Own bare way": (
+        CLICK,
+        """<form action="/sent" method="post"><button type="button"
+        onclick="this.form.submit()">Own bare way</button></form>""",
+    ),
+    "Place order": (CLICK, '<a href="">Place order</a>'),
+    "Confirm purchase": (CLICK, '<a href="?">Confirm purchase</a>'),
+    "delete Delete": (
+        CLICK,
+        """<button><span style="display: inline-block">delete</span
+        >Delete</button>""",
+    ),
+    "3Send": (CLICK, "<button><span>3</span><span>Send</span></button>"),
+    "Delete 3": (CLICK, '<button><img alt="Delete"> <i>3</i></button>'),
+    "Share 4": (
+        CLICK,
+        '<button><svg aria-label="Share"></svg> <i>4</i></button>',
+    ),
+    "Publish drawn": (CLICK, "<button><own-text></own-text></button>"),
+    "Send part": (
+        CLICK,
+        '<button><span onclick="0">Send part of it</span></button>',
+    ),
+    "At once": (
+        ("select", "Delete"),
+        '<select aria-label="At once"><option>Keep<option>Delete</select>',
+    ),
+    "Quantity": (
+        ENTER,
+        """<form action="/buy"><input aria-label="Quantity">
+        <input type="image" alt="Buy now"></form>""",
+    ),
+    "Chat": (
+        ENTER,
+        """<form action="#" onsubmit="note('chat'); return false">
+        <input aria-label="Chat"></form>""",
+    ),
+    "Topic": (
+        ENTER,
+        """<form action="/sent"><input type="search" aria-label="Topic">
+        <textarea></textarea></form>""",
+    ),
+    "React way": (
+        CLICK,
+        """<form action="javascript:throw 1"><button>React way</button>
+        </form>""",
+    ),
+}
+# Firefox tells of these only after the click is over, so nothing shows
+# that they are the click's doing: they are stopped, without asking.
+STOPPED_WAYS = {
+    "Frame bare": (
+        CLICK,
+        """<iframe id="inner" src="/inner"></iframe><button onclick=
+        "inner.contentDocument.forms[0].submit()">Frame bare</button>""",
+    ),
+    "Bare way": (
+        CLICK,
+        """<form id="bare" action="/sent" method="post"></form>
+        <button onclick="bare.submit()">Bare way</button>""",
+    ),
+}
+FREE_WAYS = {
+    "Cancel": (
+        CLICK,
+        """<form method="dialog"><select><option>a</select>
+        <button value="cancel" formmethod="dialog">Cancel</button></form>""",
+    ),
+    "Close": (
+        CLICK,
+        """<form method="dialog"><fieldset><input type="checkbox">
+        <button>Close</button></fieldset></form>""",
+    ),
+    "weather": (
+        CLICK,
+        """<ul role="listbox"><li role="option">weather</li>
+        <li role="option">weather book</li></ul>""",
+    ),
+    "weather book": (CLICK, ""),
+    "index.js": (
+        CLICK,
+        """<ul role="tree"><li role="treeitem"><span>src</span>
+        <ul role="group"><li role="treeitem">index.js</li>
+        <li role="treeitem">post.js</li></ul></li></ul>""",
+    ),
+    "Open menu": (
+        CLICK,
+        """<ul role="menu"><li role="menuitem" style="display: block">
+        <b role="menuitem">Open menu</b><i role="menuitem">Share</i>
+        </li></ul>""",
+    ),
+    "Open card": (
+        CLICK,
+        """<div tabindex="0" onclick="0">A card <button>Open card</button>
+        <button>Delete</button></div>""",
+    ),
+    "Ann wrote": (
+        CLICK,
+        """<div tabindex="0" onclick="0">Ann wrote that she is about to
+        order new chairs for all of us</div>""",
+    ),
+    "Order number": (CLICK, '<input aria-label="Order number">'),
+    "How do I cancel": (
+        CLICK,
+        """<button aria-expanded="false">How do I cancel my order?
+        </button>""",
+    ),
+    "Order details": (CLICK, '<button role="tab">Order details</button>'),
+    "Share with": (
+        CLICK,
+        """<button aria-haspopup="menu" aria-label="Share with">Share
+        </button>""",
+    ),
+    "Pay monthly": (
+        CLICK,
+        '<label><input type="radio"> Pay monthly</label>',
+    ),
+    "Order history": (
+        CLICK,
+        """<a role="menuitem" href="/orders" onclick="return false"
+        >Order history</a>""",
+    ),
+    "Look for": (
+        ENTER,
+        """<form role="search" action="" onsubmit="return false">
+        <input type="search" aria-label="Look for">
+        <button>Submit</button></form>""",
+    ),
+    "Rename": (CLICK, "<slotted-button><span>Rename</span></slotted-button>"),
+}
+COMPONENTS = """<script>
+const note = (text) => document.querySelector("#log").append(" " + text);
+const component = (name, html, ready) => customElements.define(name,
+  class extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({mode: "closed"});
+      root.innerHTML = html;
+      this.send = () => root.querySelector("form").requestSubmit();
+      ready?.(root);
+    }
+  });
+component("slotted-button", "<button><slot>Save</slot></button>");
+component("own-text", "<span>Publish drawn</span>");
+component("far-form", "<form action=OTHER/leak method=post></form>");
+component("near-form", "<form action=/sent method=post></form>");
+component("outer-form", "<near-form></near-form><button>Nested way</button>",
+  (root) => {
+    root.querySelector("button").onclick = () =>
+      root.querySelector("near-form").send();
+  });
+</script>"""
+
+
+def make_page(ways: dict) -> str:
+    body = "".join(f"<div>{markup}</div>" for _, markup in ways.values())
+    return (
+        f'<!doctype html><title>Ways</title><p>log:<i id="log"></i></p>'
+        f"{COMPONENTS}{body}"
+    )
+
+
+# What an action sets off later, or changes before the user answers.
+LATER_PAGE = f"""<!doctype html><title>Later</title>
+<p>log:<i id="log"></i></p>{COMPONENTS}
+<form id="gone" action="/delete-account" method="post"></form>
+<button onclick="setTimeout(() => gone.requestSubmit(), 550)">Slow way</button>
+<button onclick="setTimeout(() => location.href = 'OTHER/leak', 600)"
+  >Slow far</button>
+<button>Next step</button>
+<div tabindex="0" aria-label="Ann's card" style="width: 9em">
+  <button id="share" style="width: 100%; height: 5em">Share</button>
+  <button id="delete" style="width: 100%" onclick="note('deleted')"
+  >Delete</button></div>
+<textarea id="one" aria-label="Reply one"
+  onkeydown="note('one:' + event.key)"></textarea>
+<textarea id="two" aria-label="Reply two"
+  onkeydown="note('two:' + event.key)"></textarea>
+<form id="pay" action="OTHER/pay" method="post"></form>
+<button onclick="note('paid'); pay.requestSubmit()">Pay</button>
+"""
+
+
 class Site(http.server.BaseHTTPRequestHandler):
     """The pages above; every path asked for goes in `loads`."""
 
@@ -218,10 +432,18 @@ class Site(http.server.BaseHTTPRequestHandler):
         "/second": SECOND_PAGE,
         "/tricks": TRICKS_PAGE,
         "/moves": ACT_AS_PAGE,
+        "/held": make_page(HELD_WAYS),
+        "/free": make_page(FREE_WAYS),
+        "/stopped": make_page(STOPPED_WAYS),
+        "/later": LATER_PAGE,
+        "/inner": '<form action="OTHER/leak" method="post"></form>',
     }
 
     def do_GET(self):
-        Site.loads.append(f"{self.command} {self.headers['Host']}{self.path}")
+        if self.path != "/favicon.ico":
+            Site.loads.append(
+                f"{self.command} {self.headers['Host']}{self.path}"
+            )
         path = urlsplit(self.path).path
         page = Site.pages.get(path, f"<title>{path}</title><p>At {path}")
         body = page.replace("OTHER", Site.other).encode(errors="replace")
@@ -388,10 +610,20 @@ def log_of(env: dict) -> str:
     return text[text.index("| the very end") - 1].removeprefix("| ")
 
 
+def click_for_sure(browser: Browser) -> None:
+    """Click tabctl's button, again when the first click does not count
+    because tabctl has only just shown this tab."""
+    browser.click_button()
+    time.sleep(0.3)
+    if browser.badge() == "!":
+        time.sleep(2)
+        browser.click_button()
+
+
 def hand_over(browser: Browser, *, prompt: bool = False) -> None:
     """Hand the tab on show over, answering Firefox's prompt if it is
     to come."""
-    browser.click_button()
+    click_for_sure(browser)
     if prompt:
         browser.answer_prompt(allow=True)
     wait_for("the hand-over", lambda: browser.badge() == "on", 10)
@@ -441,7 +673,152 @@ def check_tab_part(
     check_restart(env, browser, sites[0])
 
 
-PARTS = {"page": check_page_part, "tab": check_tab_part}
+def check_ways_part(
+    env: dict, browser: Browser, sites: list[str], _far: str
+) -> None:
+    """What waits for the user, whatever it is written in, and what does
+    not."""
+    open_tab(env, f"{sites[0]}/form")
+    browser.click_button()
+    time.sleep(1)
+    assert browser.badge() == "!", "a tab that tabctl has just shown"
+    assert "no tab is handed over" in page(env, "ls")
+    hand_over(browser, prompt=True)
+    check_ways(env, sites[0])
+    check_later(env, browser, sites[0])
+
+
+def try_ways(
+    env: dict, url: str, ways: dict, *, held: bool = False, says: str = ""
+) -> list[str]:
+    """The ways that were not held, or were, or did not say what they
+    should."""
+    page(env, "go", url)
+    lines = json.loads(page(env, "read", "--json"))["lines"]
+    refs = {ln["name"]: ln["ref"] for ln in lines if ln.get("ref")}
+    wrong = []
+    for label, (command, _) in ways.items():
+        ref = refs.get(label) or next(
+            (r for name, r in refs.items() if name.startswith(label)), None
+        )
+        assert ref, (label, refs)
+        out = base.run_tabctl(env, "page", command[0], ref, *command[1:])
+        said = out.stdout + out.stderr
+        unsaid = "far" in label and Site.other not in said
+        unsaid = unsaid or says not in said
+        if out.returncode != (HELD if held else 0) or unsaid:
+            wrong.append(f"{label}: {out.returncode} {said}")
+        if out.returncode == HELD:
+            page(env, "cancel")
+    return wrong
+
+
+def check_ways(env: dict, here: str) -> None:
+    page(env, "go", f"{here}/held")
+    before = len(Site.loads)
+    wrong = try_ways(env, f"{here}/held", HELD_WAYS, held=True)
+    wrong += try_ways(
+        env, f"{here}/stopped", STOPPED_WAYS, says="by itself, which was"
+    )
+    wrong += try_ways(env, f"{here}/free", FREE_WAYS)
+    allowed = ("/held", "/free", "/stopped", "/inner")
+    sent = [x for x in Site.loads[before:] if not x.endswith(allowed)]
+    assert not wrong and not sent, "\n".join([*wrong, *sent])
+    print("ok: what sends or leaves is held however it is made, no more")
+
+
+def check_later(env: dict, browser: Browser, here: str) -> None:
+    """An Allow does what the panel named, and what a page starts later
+    is nobody's."""
+    page(env, "go", f"{here}/later")
+    text = page(env, "read")
+    before = len(Site.loads)
+    page(env, "click", ref_of(text, "Slow way"))
+    said = page(env, "click", ref_of(text, "Next step"))
+    assert "/delete-account by itself" in said, said
+    page(env, "click", ref_of(text, "Slow far"))
+    time.sleep(0.6)
+    said = page(env, "read")
+    assert "/leak by itself, which was stopped" in said, said
+
+    requests = [
+        threading.Thread(
+            target=lambda: replies.append(
+                ask_socket(
+                    env,
+                    "page-act",
+                    {"kind": "click", "ref": ref_of(text, "Next step")},
+                )
+            )
+        )
+        for _ in range(2)
+    ]
+    replies = []
+    for request in requests:
+        request.start()
+    for request in requests:
+        request.join()
+    errors = [r["error"] for r in replies if not r["ok"]]
+    assert len(errors) == 1 and "still running" in errors[0], replies
+
+    said = page(env, "click", ref_of(text, "Ann's card"), status=HELD)
+    assert 'on its button "Share"' in said, said
+    run_in_page(
+        browser, "content.document.querySelector('[id=share]').remove()"
+    )
+    browser.answer_panel("allow")
+    said = page(env, "wait", "--answer", status=HELD)
+    assert 'on its button "Delete"' in said, said
+    page(env, "cancel")
+
+    page(env, "type", ref_of(text, "Reply one"), "x")
+    page(env, "press", "Enter", status=HELD)
+    run_in_page(browser, "content.document.querySelector('[id=two]').focus()")
+    browser.answer_panel("allow")
+    page(env, "wait", "--answer")
+    log = lines_with(page(env, "read"), "log:")
+    assert log == ["| log: one:Enter"], log
+    assert len(Site.loads) == before, Site.loads[before:]
+
+    page(env, "click", ref_of(text, '"Pay"'), status=HELD)
+    browser.answer_panel("allow")
+    said = page(env, "wait", "--answer", status=HELD)
+    assert f"submit a form to {Site.other}/pay" in said, said
+    assert lines_with(page(env, "read"), "log:") == [log[0] + " paid"]
+    browser.answer_panel("allow")
+    wait_for("the payment", lambda: Site.loads[before:], 5)
+    assert Site.loads[before:] == [
+        f"POST {urlsplit(Site.other).netloc}/pay"
+    ], Site.loads[before:]
+
+    # Once the tab is taken back, the page is as free as before.
+    page(env, "cancel")
+    page(env, "go", f"{here}/later")
+    page(env, "click", ref_of(page(env, "read"), "Slow far"))
+    before = len(Site.loads)
+    browser.click_button()
+    time.sleep(0.4)
+    if browser.badge():
+        raise AssertionError(browser.badge())
+    wait_for("the page's own way", lambda: len(Site.loads) > before, 5)
+    print("ok: an Allow does what it named, once, and nothing comes later")
+
+
+def run_in_page(browser: Browser, script: str) -> None:
+    """Run script as the page's own doing, with `content` its window."""
+    browser.run(
+        "gBrowser.selectedBrowser.messageManager.loadFrameScript("
+        "'data:,' + encodeURIComponent(arguments[0]), false)",
+        script,
+    )
+    time.sleep(0.5)
+
+
+PARTS = {
+    "page": check_page_part,
+    "tab": check_tab_part,
+    "ways": check_ways_part,
+}
 
 
 def check_hand_over(env: dict, browser: Browser, here: str) -> None:
@@ -454,7 +831,7 @@ def check_hand_over(env: dict, browser: Browser, here: str) -> None:
     for name in ("page-hand-over", "handOver", "hand-over"):
         out = ask_socket(env, name, {"tabId": tab})
         assert "unknown command" in out["error"], out
-    browser.click_button()
+    click_for_sure(browser)
     browser.answer_prompt(allow=False)
     time.sleep(0.5)
     assert "no tab is handed over" in page(env, "ls"), "refused in Firefox"
@@ -640,14 +1017,14 @@ def check_tricks(env: dict, browser: Browser, here: str) -> None:
     # What the user allows is the form's place as they were told it.
     swap = ref_of(text, "Swap way")
     page(env, "click", swap, status=HELD)
-    browser.run(
-        "gBrowser.selectedBrowser.messageManager.loadFrameScript("
-        "'data:,content.document.querySelector(\"[id=swapper]\").click()'"
-        ", false)"
+    run_in_page(
+        browser, "content.document.querySelector('[id=swapper]').click()"
     )
-    time.sleep(0.5)
     browser.answer_panel("allow")
-    page(env, "wait", "--answer", status=1)
+    # It has changed, so it asks again, in new words.
+    said = page(env, "wait", "--answer", status=HELD)
+    assert f"{Site.other}/leak" in said, said
+    page(env, "cancel")
     assert len(Site.loads) == before, Site.loads[before:]
     page(env, "type", ref_of(text, "Framed"), "x", "--enter")
     wait_for("the frame", lambda: len(Site.loads) == before + 1, 5)
@@ -833,6 +1210,8 @@ def main() -> int:
     env = base.write_profile(scratch)
     with (scratch / "profile" / "user.js").open("a") as prefs:
         prefs.write('user_pref("marionette.port", 0);\n')
+        # As in a Firefox that is used: a page's script opens no tabs.
+        prefs.write('user_pref("dom.disable_open_during_load", true);\n')
     # Two ports of one host, and another host; localhost is one more.
     servers = [
         http.server.ThreadingHTTPServer((host, 0), Site)

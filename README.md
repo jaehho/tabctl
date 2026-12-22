@@ -8,7 +8,7 @@ A Firefox extension keeps a connection open to a small native host, and the `tab
 
 ## Install
 
-Needs Firefox 140 or later and Python 3.11 or later, with nothing beyond the standard library.
+Needs Firefox 140 or later (147 for agents to click and type) and Python 3.11 or later, with nothing beyond the standard library.
 
 ```sh
 make install   # tabctl and tabctl-native-host in ~/.local/bin, and Firefox's native host manifest
@@ -84,7 +84,7 @@ urls = ["https://docs.*", "https://*.readthedocs.io/*"]
 
 ### Tabs handed over to agents
 
-Click tabctl's button in Firefox's toolbar to hand the tab on show over to agents, and click it again to take the tab back. The first time on a site, Firefox asks whether tabctl may access it; that is remembered, and about:addons takes it away again. A handed-over tab sits in a tab group of its own titled "🤖 agent", and goes back to its old group, or its pin, when you take it back. The hand-over also ends when the tab leaves that group or closes, and when Firefox or the extension restarts. A keyboard shortcut for the button can be set in about:addons, gear menu, Manage Extension Shortcuts.
+Click tabctl's button in Firefox's toolbar to hand the tab on show over to agents, and click it again to take the tab back. The first time on a site, Firefox asks whether tabctl may access it; that is remembered, and about:addons takes it away again. A handed-over tab sits in a tab group of its own titled "🤖 agent", and goes back to its old group, or its pin, when you take it back. The hand-over also ends when the tab leaves that group or closes, and when Firefox or the extension restarts. A click within two seconds of `tabctl` bringing the tab forward does not count, since it was likely meant for the tab before. A keyboard shortcut for the button can be set in about:addons, gear menu, Manage Extension Shortcuts.
 
 Nothing but that button hands a tab over: `tabctl` has no command for it. In a tab that is handed over, an agent can do this:
 
@@ -109,11 +109,13 @@ tabctl page cancel                # withdraw what waits for you
 
 - click something whose name says that it sends, publishes, buys, pays or deletes, in English, Portuguese, Spanish, French, German or Korean;
 - submit a form that is not a search, or press Enter in a text field that is not a search field;
-- go to a site you have not allowed in that tab, by address or by link, or send a form there. When a page goes to one by itself, the agent can neither read nor act there until you allow it. Each host and port counts as a site of its own.
+- go to a site you have not allowed in that tab, or send a form there, by an address, a link or whatever a click sets off in the page. When a page goes to one by itself, the agent can neither read nor act there until you allow it. Each host and port counts as a site of its own.
 
-This catches what is plainly labelled and the forms that a click submits at once. A form that the page's script sends later or by itself, an icon with no name, or a "Continue" that places an order, goes through, so hand over only what you would let the agent act on.
+Forms and sites are not judged by how a page is written: Firefox itself announces every form and every address that a page is about to load, and tabctl stops what you have not allowed. It keeps doing so after the agent's last action, until you click or press a key in the page or take the tab back. What is stopped then, and cannot be told for certain to come from the action (a form that a script sends a moment later), is not put to you as a question: the agent is told, and you can do it yourself.
 
-**What an agent does not get:** what is in a password, card or one-time-code field, which it cannot fill in either. A field counts as one by its type, its `autocomplete` or its name, id or label, so one that a site labels as nothing of the kind is read like any other, and so may be a password that the page was already showing as plain text when you handed the tab over. It cannot upload files.
+The names are only a net. A page's script can send what it likes without a form, so an icon with no name, or a "Continue" that places an order by script, goes through. Hand over only what you would let the agent act on. A page's own scripts can also reach other sites as they always could, with or without an agent.
+
+**What an agent does not get:** what is in a password, card or one-time-code field, which it cannot fill in either. A field counts as one by its type, its `autocomplete` or its name, id, label or placeholder, so one that a site labels as nothing of the kind is read like any other, and so may be a password that the page was already showing as plain text when you handed the tab over. It cannot upload files.
 
 **What a page can do to an agent.** A page's text can try to give the agent instructions. `read` puts it between two lines with a random mark that the page cannot know, and removes characters that cannot be seen, but whether the agent keeps to your instructions is up to the agent.
 
@@ -157,7 +159,7 @@ It runs the tests and lint, writes the version into `extension/manifest.json`, `
 ```sh
 make test            # rules, the host's protocol and the launcher, on scratch sockets
 make check-firefox   # end to end in a headless Firefox (~40 s)
-make check-page      # `tabctl page` the same way (~25 s)
+make check-page      # `tabctl page` the same way (~30 s)
 make try             # this tree's extension in a Firefox window with a profile of its own
 make lint
 ```

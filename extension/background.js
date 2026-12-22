@@ -99,6 +99,9 @@ async function receive(port, message) {
     if (!handler) {
       throw new Error(`unknown command: ${cmd}`);
     }
+    if (!(cmd in PAGE_HANDLERS)) {
+      noteCommand(); // handover.js
+    }
     port.postMessage({ id, ok: true, result: await handler(args ?? {}) });
   } catch (error) {
     port.postMessage({ id, ok: false, error: String(error.message ?? error) });

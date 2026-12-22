@@ -134,8 +134,10 @@ globalThis.tabctlPage ??= (() => {
     if (tag === "select") {
       return element.multiple ? "listbox" : "combobox";
     }
-    if (tag === "a" || tag === "area") {
-      return addressOf(element) === null ? "" : "link";
+    // The browser's own word for a link, whatever it is written in: in
+    // MathML any element can be one.
+    if (element.matches(":any-link")) {
+      return "link";
     }
     if (isEditingHost(element)) {
       return "textbox";
@@ -143,21 +145,14 @@ globalThis.tabctlPage ??= (() => {
     return lookUp(TAG_ROLES, tag) ?? "";
   }
 
-  // Where a link leads, null when it is none. In an SVG `href` is an object
-  // and may be written xlink:href.
+  // Where a link leads. In an SVG `href` is an object and may be written
+  // xlink:href.
   function addressOf(link) {
     const given =
       link.getAttribute("href") ??
-      link.getAttributeNS("http://www.w3.org/1999/xlink", "href");
-    return given === null
-      ? null
-      : (URL.parse(given, link.baseURI)?.href ?? given);
-  }
-
-  function linkAmong(elements) {
-    return elements.find(
-      (e) => ["a", "area"].includes(e.localName) && addressOf(e) !== null,
-    );
+      link.getAttributeNS("http://www.w3.org/1999/xlink", "href") ??
+      "";
+    return URL.parse(given, link.baseURI)?.href ?? given;
   }
 
   // Whether what is opened in this target stays in the tab.
@@ -186,43 +181,117 @@ globalThis.tabctlPage ??= (() => {
       : text;
   const squash = (text) => (text ?? "").replace(/\s+/g, " ").trim();
 
-  // What an element says, with what a page's own component is given to show
-  // in it (its slots), which innerText leaves out.
-  function textIn(element) {
-    const slots = [...element.querySelectorAll("slot")];
-    if (element.localName === "slot") {
-      slots.push(element);
+  // What is shown in place of an element's children: a component's own
+  // content, and in its slots what the page puts there.
+  function shownIn(element) {
+    const root = element.openOrClosedShadowRoot;
+    if (root) {
+      return [...root.childNodes];
     }
-    const given = slots
-      .flatMap((slot) => slot.assignedNodes({ flatten: true }))
-      .map((node) => node.innerText ?? node.textContent);
-    return squash([element.innerText ?? element.textContent, ...given].join(" "));
+    const given = element.localName === "slot" ? element.assignedNodes() : [];
+    return given.length > 0 ? given : [...element.childNodes];
+  }
+
+  // The slot that element is shown in, also in a closed component, whose
+  // slots assignedSlot keeps to itself.
+  function slotOf(element) {
+    const root = element.parentElement?.openOrClosedShadowRoot;
+    return root
+      ? [...root.querySelectorAll("slot")].find((slot) =>
+          slot.assignedNodes().includes(element),
+        )
+      : null;
+  }
+
+  // The element that element is shown in, through components and slots.
+  function outwards(element) {
+    return (
+      slotOf(element) ??
+      element.parentElement ??
+      element.getRootNode().host ??
+      null
+    );
+  }
+
+  // What an element says: {text} as it is shown, {apart} with a space
+  // between all its parts ("3Send" may be a count and a word), and the
+  // labels of the parts that have one. Long texts are left off early. With
+  // `own`, without the controls in it, which speak for themselves; what
+  // merely takes clicks inside a control is a part of it.
+  function wordsIn(element, { own = false } = {}) {
+    const parts = [];
+    const labels = [];
+    let length = 0;
+    const apartFrom = (node) =>
+      isControl(node) || (!isControl(element) && isClickable(node));
+    const add = (text) => {
+      parts.push(text);
+      length += text.trim().length;
+    };
+
+    function visit(node, seen) {
+      if (length > NAME_LIMIT) {
+        return;
+      }
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (seen) {
+          add(node.data);
+        }
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE || SKIPPED.has(node.localName)) {
+        return;
+      }
+      const style = getComputedStyle(node);
+      if (!node.checkVisibility() && style.display !== "contents") {
+        return;
+      }
+      if (own && apartFrom(node)) {
+        return;
+      }
+      const picture = ["img", "svg"].includes(node.localName);
+      const title = picture && node.querySelector(":scope > title");
+      const label = squash(
+        node.getAttribute("aria-label") ||
+          node.getAttribute("alt") ||
+          node.getAttribute("title") ||
+          (title ? title.textContent : ""),
+      );
+      const hidden = node.getAttribute("aria-hidden") === "true";
+      if (label && picture && !hidden) {
+        add(` ${label} `);
+      } else if (label) {
+        labels.push(label);
+      }
+      const apart = !/^(inline|contents)$/.test(style.display);
+      if (apart || node.localName === "br") {
+        add(" ");
+      }
+      for (const child of shownIn(node)) {
+        visit(child, style.visibility === "visible");
+      }
+      if (apart) {
+        add(" ");
+      }
+    }
+
+    for (const child of shownIn(element)) {
+      visit(child, true);
+    }
+    return {
+      text: squash(parts.join("")),
+      apart: squash(parts.join(" ")),
+      labels,
+    };
   }
 
   function contentName(element) {
-    const text = textIn(element);
-    if (text) {
-      return text;
-    }
-    for (const inner of element.querySelectorAll(
-      "[aria-label], [alt], [title], svg title",
-    )) {
-      const name = squash(
-        inner.getAttribute("aria-label") ??
-          inner.getAttribute("alt") ??
-          inner.getAttribute("title") ??
-          inner.textContent,
-      );
-      if (name) {
-        return name;
-      }
-    }
-    return "";
+    const { text, labels } = wordsIn(element);
+    return text || labels[0] || "";
   }
 
-  // The name a person would know the element by. It follows the order of
-  // the accessible name standard (accname), without its rarer cases.
-  function nameOf(element, role = roleOf(element)) {
+  // The names that the page gives an element, apart from what is in it.
+  function givenNames(element) {
     const root = element.getRootNode();
     const labelledBy = (element.getAttribute("aria-labelledby") ?? "")
       .split(/\s+/)
@@ -230,12 +299,20 @@ globalThis.tabctlPage ??= (() => {
       .filter(Boolean)
       .join(" ");
     const isButton = element.localName === "input" && isPressed(element);
+    return [
+      labelledBy,
+      squash(element.getAttribute("aria-label")),
+      squash([...(element.labels ?? [])].map((l) => l.innerText).join(" ")),
+      isButton ? squash(element.value) || element.alt || element.type : "",
+      squash(element.getAttribute("alt")),
+    ].filter(Boolean);
+  }
+
+  // The name a person would know the element by. It follows the order of
+  // the accessible name standard (accname), without its rarer cases.
+  function nameOf(element, role = roleOf(element)) {
     const name =
-      labelledBy ||
-      squash(element.getAttribute("aria-label")) ||
-      squash([...(element.labels ?? [])].map((l) => l.innerText).join(" ")) ||
-      (isButton && (squash(element.value) || element.alt || element.type)) ||
-      squash(element.getAttribute("alt")) ||
+      givenNames(element)[0] ||
       (NAMED_BY_CONTENT.has(role) && contentName(element)) ||
       squash(element.getAttribute("title")) ||
       squash(element.getAttribute("placeholder")) ||
@@ -251,11 +328,11 @@ globalThis.tabctlPage ??= (() => {
 
   const SECRET_AUTOCOMPLETE =
     /(^|\s)(cc-|one-time-code|(current|new)-password)/i;
-  // Matched against a field's name, id and label, as separate words.
+  // Matched against a field's names, as separate words.
   const SECRET_NAME = new RegExp(
-    "passw|passcode|passphrase|" +
-      "\\b(pwd|pin|t?otp|2 ?fa|mfa|cvv|cvc|csc|" +
-      "((credit|debit) ?)?(card|cc) ?(number|num|no|nr)|" +
+    "passw|passcode|passphrase|cvv|cvc|\\botp|otp\\b|pin ?code|" +
+      "card ?(number|num\\b|no\\b|nr\\b)|" +
+      "\\b(pwd|pin|2 ?fa|mfa|csc|cc ?(number|num|no|nr)|" +
       "(security|verification|authentication|auth|login) ?code|" +
       "one ?time ?(code|password|pin))\\b",
     "i",
@@ -276,8 +353,8 @@ globalThis.tabctlPage ??= (() => {
       SECRET_AUTOCOMPLETE.test(element.getAttribute("autocomplete") ?? "") ||
       (["input", "select"].includes(element.localName) &&
         !isPressed(element) &&
-        [element.name, element.id, nameOf(element)].some((name) =>
-          SECRET_NAME.test(inWords(name)),
+        [element.name, element.id, element.placeholder, nameOf(element)].some(
+          (name) => SECRET_NAME.test(inWords(name ?? "")),
         ))
     );
   }
@@ -291,6 +368,23 @@ globalThis.tabctlPage ??= (() => {
     return name
       ? `${kind} "${cut(name, SAID_LIMIT)}"`
       : `${kind} with no name`;
+  }
+
+  function isControl(element) {
+    return (
+      CONTROLS.has(roleOf(element)) ||
+      ["button", "summary"].includes(element.localName)
+    );
+  }
+
+  // Whether something that is no control by its role takes clicks.
+  function isClickable(element) {
+    const hasPointer = (e) => e && getComputedStyle(e).cursor === "pointer";
+    return (
+      element.hasAttribute("onclick") ||
+      (element.hasAttribute("tabindex") && element.tabIndex >= 0) ||
+      Boolean(hasPointer(element) && !hasPointer(outwards(element)))
+    );
   }
 
   function isDisabled(element) {
@@ -348,31 +442,15 @@ globalThis.tabctlPage ??= (() => {
     // `named` is set inside an element that is named by its content, whose
     // text has been said already.
     function visitChildren(element, depth, named) {
-      const root = element.openOrClosedShadowRoot;
-      const assigned =
-        element.localName === "slot" ? element.assignedNodes() : [];
-      const children = root
-        ? root.childNodes
-        : assigned.length > 0
-          ? assigned
-          : element.childNodes;
-      for (const child of children) {
+      for (const child of shownIn(element)) {
         visit(child, depth, named);
       }
     }
 
     function visitFrame(element, depth) {
-      let inner = null;
-      try {
-        inner = element.contentDocument;
-      } catch {
-        // Another site's frame.
-      }
-      const own =
-        inner?.body &&
-        [location.origin, "null"].includes(inner.location.origin);
+      const inner = documentIn(element);
       const src = element.src ? URL.parse(element.src)?.origin : null;
-      if (own) {
+      if (inner?.body) {
         lines.push({ depth, role: "iframe", name: nameOf(element) });
         visitChildren(inner.body, depth + 1, false);
         flush(depth + 1);
@@ -410,17 +488,15 @@ globalThis.tabctlPage ??= (() => {
         return;
       }
       const role = roleOf(node);
+      if (named && role === "img") {
+        return;
+      }
       if (role === "iframe") {
         flush(depth);
         visitFrame(node, depth);
         return;
       }
-      const clickable =
-        !named &&
-        !CONTROLS.has(role) &&
-        (node.hasAttribute("onclick") ||
-          (node.hasAttribute("tabindex") && node.tabIndex >= 0) ||
-          (style.cursor === "pointer" && !hasPointer(node.parentElement)));
+      const clickable = !named && !CONTROLS.has(role) && isClickable(node);
       if (!role && !clickable) {
         const cell = node.localName === "td" || node.localName === "th";
         if (block && !cell) {
@@ -440,9 +516,9 @@ globalThis.tabctlPage ??= (() => {
       flush(depth);
       const line = { depth, role: role || "clickable" };
       line.name = nameOf(node, role);
-      const content = textIn(node);
-      if (!line.name && clickable && content.length <= NAME_LIMIT) {
-        line.name = content || contentName(node);
+      const content = line.name || clickable ? contentName(node) : "";
+      if (!line.name && content.length <= NAME_LIMIT) {
+        line.name = content;
       }
       const control = clickable || CONTROLS.has(role);
       if (control) {
@@ -471,8 +547,15 @@ globalThis.tabctlPage ??= (() => {
     return lines;
   }
 
-  function hasPointer(element) {
-    return element !== null && getComputedStyle(element).cursor === "pointer";
+  // The document in a frame, null when it is another site's.
+  function documentIn(frame) {
+    try {
+      const inner = frame.contentDocument;
+      const own = [location.origin, "null"].includes(inner?.location.origin);
+      return own ? inner : null;
+    } catch {
+      return null;
+    }
   }
 
   function addDetails(line, element, role) {
@@ -567,13 +650,48 @@ globalThis.tabctlPage ??= (() => {
     "bestellen|bezahlen|buchen|bestätigen";
   const word = (words) =>
     new RegExp(`(?<![\\p{L}\\p{N}])(${words})(?![\\p{L}\\p{N}])`, "iu");
-  const DELETES_WORD = word(DELETES);
-  const SENDS_WORD = word(SENDS);
-  const SHORT_NAME = 40;
-  const WHOLLY_SENDS = new RegExp(`^(${SENDS})( now)?$`, "iu");
   // Korean joins endings to a word, so these match anywhere.
   const KOREAN =
-    /보내기|전송|게시|올리기|공유|초대|구매|주문|결제|구독|송금|예약|확정|승인|삭제|제거|탈퇴/;
+    "보내기|전송|게시|올리기|공유|초대|구매|주문|결제|구독|송금|예약|확정|승인|" +
+    "삭제|제거|탈퇴";
+  const SHORT_NAME = 40;
+  const anyOf = (...patterns) => (name) => patterns.some((p) => p.test(name));
+  // How a name has to say it, by what bears the name.
+  const SAYS = {
+    // A button: anywhere in its name.
+    button: anyOf(word(`${DELETES}|${SENDS}`), new RegExp(KOREAN, "u")),
+    // A long text that takes clicks: as its first word.
+    text: anyOf(new RegExp(`^(${DELETES}|${SENDS})(?![\\p{L}\\p{N}])`, "iu")),
+    // A link: "Order" may well order, "Order history" is a place to go.
+    link: anyOf(
+      new RegExp(`^(${DELETES})(?![\\p{L}\\p{N}])`, "iu"),
+      new RegExp(`^(${SENDS})( now)?$`, "iu"),
+      new RegExp(`^(${KOREAN})(하기)?$`, "u"),
+    ),
+    // An entry in a list, which may be any word: nothing but that.
+    entry: anyOf(
+      new RegExp(`^(${DELETES}|${SENDS})( now)?$`, "iu"),
+      new RegExp(`^(${KOREAN})(하기)?$`, "u"),
+    ),
+  };
+  // Controls that a click only fills in, chooses in or ticks.
+  const SETS = new Set([
+    "checkbox",
+    "combobox",
+    "listbox",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "radio",
+    "searchbox",
+    "slider",
+    "spinbutton",
+    "textbox",
+  ]);
+  // A button that leaves a form or dialog as it was.
+  const LEAVES =
+    /^(cancel|close|dismiss|back|no|no,? thanks|not now|later|[x×✕✖]|cancelar|fechar|cerrar|annuler|fermer|abbrechen|schließen|취소|닫기)$/i;
+  // A name that a search form's button often keeps from the browser.
+  const ONLY_SUBMITS = /^(submit|enviar|envoyer|absenden|제출)$/i;
 
   // element and everything a click on it reaches, outwards, through the
   // shadow roots and slots that a page's own components are made of.
@@ -584,56 +702,73 @@ globalThis.tabctlPage ??= (() => {
       if (node.localName === "label" && node.control) {
         reached.push(node.control);
       }
-      node =
-        node.openOrClosedAssignedSlot ??
-        node.assignedSlot ??
-        node.parentElement ??
-        node.getRootNode().host;
+      node = outwards(node);
     }
     return reached;
   }
 
+  // Whether a link only leads somewhere. One to the page it is on is a
+  // button in all but name; "#/orders" is how some sites name a page.
   function isPlainLink(element) {
     return (
-      element.localName === "a" &&
-      !element.hasAttribute("role") &&
+      element.matches(":any-link") &&
+      roleOf(element) !== "button" &&
       /^https?:/.test(addressOf(element)) &&
-      !element.getAttribute("href")?.startsWith("#")
+      !/^([?]?$|#(?!\/.))/.test(element.getAttribute("href") ?? "none")
     );
   }
 
-  // Whether an element's name says that it sends, spends or deletes. One
-  // that only lies around the element aimed at counts if it is pressed too:
-  // a dialog or a menu may say "Delete" and hold a "Cancel".
-  function isNamedToAct(element, aimedAt) {
-    const role = roleOf(element);
-    const control =
-      CONTROLS.has(role) || ["button", "summary"].includes(element.localName);
-    if (element !== aimedAt && !control) {
-      const pressed = !role && references.has(element);
-      if (!pressed || contentName(element).length > SHORT_NAME) {
-        return false;
-      }
-    }
-    const names = [
-      nameOf(element),
-      element.getAttribute("aria-label"),
-      element.getAttribute("title"),
-    ];
-    if (element.localName === "input" && isPressed(element)) {
-      names.push(element.value);
-    }
-    if (!isTypedIn(element) && element.localName !== "select") {
-      names.push(contentName(element));
-    }
-    const link = isPlainLink(element);
-    return names.map(squash).some(
-      (name) =>
-        DELETES_WORD.test(name) ||
-        KOREAN.test(name) ||
-        // "Order history" is a place to go, "Order" may well order.
-        (link ? WHOLLY_SENDS : SENDS_WORD).test(name),
+  // Whether a click on this only opens something: a menu, an answer, a tab.
+  function onlyOpens(element, role) {
+    return (
+      element.localName === "summary" ||
+      role === "tab" ||
+      element.hasAttribute("aria-expanded") ||
+      !["false", null].includes(element.getAttribute("aria-haspopup"))
     );
+  }
+
+  // What a click that lands on the first of `reached` presses: the
+  // innermost thing there that takes clicks.
+  function pressedIn(reached) {
+    return reached.find((e) => isControl(e) || isClickable(e));
+  }
+
+  // Whether an element says by its name that it sends, spends or deletes.
+  // One that is only around what is `pressed` counts for what it says
+  // itself: a menu or a card may hold a "Delete" beside its "Open".
+  function isNamedToAct(element, pressed) {
+    const role = roleOf(element);
+    const control = isControl(element);
+    if (
+      SETS.has(role) ||
+      isTypedIn(element) ||
+      onlyOpens(element, role) ||
+      (!pressed.includes(element) &&
+        !control &&
+        (role || !isClickable(element)))
+    ) {
+      return false;
+    }
+    const { text, apart, labels } = wordsIn(element, { own: true });
+    const names = [
+      ...givenNames(element),
+      squash(element.getAttribute("title")),
+      text,
+      apart,
+      ...labels,
+    ];
+    return names.filter(Boolean).some((name) => {
+      if (isPlainLink(element) || (!control && !pressed.includes(element))) {
+        return SAYS.link(name);
+      }
+      if (["option", "treeitem"].includes(role)) {
+        return SAYS.entry(name);
+      }
+      return control || name.length <= SHORT_NAME
+        ? SAYS.button(name)
+        : SAYS.text(name);
+    });
   }
 
   function isSubmitter(element) {
@@ -646,15 +781,21 @@ globalThis.tabctlPage ??= (() => {
 
   function isSearch(form) {
     const fields = [...form.elements];
-    if (fields.some((f) => f.type === "password" || f.type === "file")) {
+    const marked = form.closest('[role="search"], search') !== null;
+    if (
+      fields.some((f) => f.type === "file" || isSecret(f)) ||
+      (!marked && fields.some((f) => f.localName === "textarea"))
+    ) {
       return false;
     }
-    // A form without a method counts as GET, but so does every form that a
-    // script sends, so GET alone does not say that it only searches.
+    // A form that says nothing of where or how it goes counts as GET too,
+    // but its script sends it, so GET alone does not say that it searches.
+    const action = form.getAttribute("action") ?? "";
     return (
-      form.hasAttribute("action") ||
-      form.closest('[role="search"], search') !== null ||
-      fields.some(isSearchField)
+      marked ||
+      fields.some(isSearchField) ||
+      /^get$/i.test(form.getAttribute("method") ?? "") ||
+      !/^(#|javascript:|$)/i.test(action.trim())
     );
   }
 
@@ -667,21 +808,28 @@ globalThis.tabctlPage ??= (() => {
   }
 
   // What submitting form by submitter needs: null when nothing, {error}
-  // when it cannot be done here, else {origin, clause, why}, where clause
-  // tells the user where the form goes.
+  // when it cannot be done here, else {form, address, place, clause, why},
+  // where place and clause tell the user where the form goes.
   function judgeSubmit(form, submitter, allowed) {
     const given = (name) =>
       submitter?.getAttribute(`form${name}`) ?? form.getAttribute(name) ?? "";
+    const describeSubmit = (address, place, why) => ({
+      form,
+      address,
+      place,
+      clause: `, which submits a form to ${place}`,
+      why,
+    });
     const method = given("method").toLowerCase();
     if (method === "dialog") {
       // It goes nowhere, but its script may send what is filled in.
-      return [...form.elements].every(isPressed)
-        ? null
-        : {
-            origin: location.origin,
-            clause: ", which submits a form",
-            why: "it submits a form",
-          };
+      const filled = [...form.elements].some(
+        (e) => !isPressed(e) && !["fieldset", "output"].includes(e.localName),
+      );
+      const leaves = submitter && LEAVES.test(nameOf(submitter));
+      return filled && !leaves
+        ? describeSubmit(null, "this page", "it submits a form")
+        : null;
     }
     if (!staysInTab(form, given("target"))) {
       return {
@@ -691,36 +839,40 @@ globalThis.tabctlPage ??= (() => {
       };
     }
     const to = URL.parse(given("action") || document.URL, form.baseURI);
-    const origin = to?.origin ?? "an unknown address";
-    const place = origin === location.origin ? "" : ` to ${origin}`;
-    const clause = `, which submits a form${place}`;
+    const scripted = to?.protocol === "javascript:";
+    const origin = scripted ? location.origin : (to?.origin ?? "null");
+    const path = scripted ? "this page" : cut(to?.pathname ?? "", SAID_LIMIT);
+    const place = origin === location.origin ? path : origin + path;
+    const address = scripted ? null : origin + to?.pathname;
     if (!allowed.includes(origin)) {
       const why = `the user has not allowed ${origin} in this tab`;
-      return { origin, clause, why };
+      return describeSubmit(address, place, why);
     }
     if (method !== "post" && isSearch(form)) {
       return null;
     }
-    return { origin, clause, why: "it submits a form" };
+    return describeSubmit(address, place, "it submits a form");
   }
 
   const NAMED = "its name says that it sends, publishes, spends or deletes";
 
-  // What a click aimed at an element that lands on `hit` needs: {error}, or {clause, why},
-  // with why null when it needs nothing.
+  // What a click aimed at an element that lands on `hit` needs: {error},
+  // or {form, clause, why}, with why null when it needs nothing.
   function judgeClick(aimedAt, hit, allowed) {
     const reached = reachedFrom(hit);
     const submitter = reached.find(isSubmitter);
     const submit =
       submitter && judgeSubmit(submitter.form, submitter, allowed);
-    if (submit?.error) {
+    if (submit) {
       return submit;
     }
-    const named = [aimedAt, ...reached].some((e) => isNamedToAct(e, aimedAt));
-    return {
-      clause: submit?.clause ?? "",
-      why: submit?.why ?? (named ? NAMED : null),
-    };
+    const pressed = [aimedAt, pressedIn(reached)];
+    const named = [aimedAt, ...reached].some(
+      (e) =>
+        isNamedToAct(e, pressed) &&
+        !(e === submitter && ONLY_SUBMITS.test(nameOf(e))),
+    );
+    return { form: null, clause: "", why: named ? NAMED : null };
   }
 
   // The same for Enter in a text field.
@@ -728,21 +880,25 @@ globalThis.tabctlPage ??= (() => {
     const { form } = field;
     if (field.localName === "input" && form) {
       const button = defaultButton(form);
-      const submit = judgeSubmit(form, button, allowed);
-      if (submit) {
-        return submit;
-      }
-      return { clause: "", why: button && isNamedToAct(button, button) ? NAMED : null };
+      return button
+        ? judgeClick(button, button, allowed)
+        : (judgeSubmit(form, null, allowed) ?? { clause: "", why: null });
     }
     return {
+      form: null,
       clause: "",
       why: isSearchField(field) ? null : "Enter in a text field often sends it",
     };
   }
 
-  // The button that Enter in one of form's fields presses.
+  // The button that Enter in one of form's fields presses. form.elements
+  // leaves out those that are pictures.
   function defaultButton(form) {
-    return [...form.elements].find(isSubmitter) ?? null;
+    return (
+      [...form.getRootNode().querySelectorAll("button, input")].find(
+        (e) => isSubmitter(e) && e.form === form,
+      ) ?? null
+    );
   }
 
   function isTypedIn(element) {
@@ -800,77 +956,242 @@ globalThis.tabctlPage ??= (() => {
     return changed || document.URL !== url || look() !== before;
   }
 
-  // Does `action`, which `said` describes, and returns {changed}; or
-  // {held} or {error} when it set off a submit that needs the user, which
-  // is then stopped. It catches what the judges above cannot foresee, a
-  // script of the page that submits a form, except by form.submit(), which
-  // tells nobody, or later than NOTICE_MS.
-  async function guarded(element, said, { allowed, approved }, action) {
-    let stopped = null;
-    const onSubmit = (event) => {
-      const verdict = judgeSubmit(event.target, event.submitter, allowed);
+  // Where a submit and a navigation can be heard: a submit only inside the
+  // component it happens in, both only inside the frame.
+  function placesIn(root) {
+    const places = [];
+    for (const element of root.querySelectorAll("*")) {
+      const shadow = element.openOrClosedShadowRoot;
+      if (shadow) {
+        places.push(shadow, ...placesIn(shadow));
+      }
+      const inner =
+        ["iframe", "frame"].includes(element.localName) && documentIn(element);
+      if (inner) {
+        places.push(inner.defaultView, ...placesIn(inner));
+      }
+    }
+    return places;
+  }
+
+  // What watches over the last action: {end, acting, attending, passed,
+  // stopped}. It stops what the judges above cannot foresee, by the events
+  // with which Firefox announces every submit and every load that a page
+  // starts, whatever started it. It stays until the next action, the
+  // user's own click or key in the page, or take-back, because a page may
+  // well take a while.
+  let guard = null;
+  // The submit that was stopped last and that the user is asked about:
+  // {held, form, submitter, bare}, where bare says that the page called form.submit(),
+  // which runs no handler.
+  let stoppedSubmit = null;
+
+  function release() {
+    guard?.end.abort();
+    guard = null;
+  }
+
+  // `said` describes the action on element, and `form` is the one it is
+  // foreseen to submit. `approved` is what the user has allowed, in the
+  // words of `said` and the submit's clause; it lets one submit pass.
+  function watchOver(element, { said, form: foreseen = null, allowed, approved }) {
+    release();
+    const end = new AbortController();
+    const state = {
+      end,
+      acting: false,
+      attending: true,
+      passed: null,
+      stopped: null,
+    };
+    guard = state;
+
+    function stop(event, what) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (state.stopped) {
+        return;
+      }
+      state.stopped = what;
+      if (!state.attending) {
+        const { note } = noteOf(what);
+        browser.runtime.sendMessage({ what: "stopped", note }).catch(() => {});
+      }
+    }
+
+    // Whether the submit may go on; otherwise it has been stopped.
+    function judge(event, form, submitter, bare) {
+      const verdict = judgeSubmit(form, submitter, allowed);
+      if (!verdict) {
+        return true;
+      }
+      // A submit counts as the action's own only when it surely is: an
+      // earlier action may have left the page with one still to come.
+      const own =
+        state.acting ||
+        form === foreseen ||
+        form === element.form ||
+        reachedFrom(element).includes(form);
+      const named =
+        form === foreseen
+          ? approved === said + verdict.clause
+          : own &&
+            approved === said &&
+            (verdict.address ?? "").startsWith(`${location.origin}/`);
+      if (!verdict.error && !state.passed && named) {
+        state.passed = { form, address: verdict.address };
+        return true;
+      }
+      if (verdict.error) {
+        stop(event, { error: verdict.error });
+      } else if (!own || state.passed || !state.attending) {
+        stop(event, { submits: verdict.place });
+      } else {
+        const held = `submit a form to ${verdict.place}`;
+        const why = `${verdict.why}, and the page's script does it on: ${said}`;
+        if (!state.stopped) {
+          stoppedSubmit = { held, form, submitter, bare };
+        }
+        stop(event, { held, why, resumes: true });
+      }
+      return false;
+    }
+
+    const onSubmit = (event) =>
+      judge(event, event.target, event.submitter, false);
+
+    function onNavigate(event, inFrame) {
+      const { url, sameDocument } = event.destination;
+      const to = URL.parse(url);
+      const source = event.sourceElement;
       if (
-        !verdict ||
-        (!verdict.error && approved === said + verdict.clause) ||
-        (approved === said && verdict.origin === location.origin)
+        event.userInitiated ||
+        sameDocument ||
+        !/^https?:$/.test(to?.protocol) ||
+        // What a page loads into its frames by itself is its own content.
+        (inFrame && !source && !event.formData)
       ) {
         return;
       }
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      if (stopped) {
+      const submitter = source && isSubmitter(source) ? source : null;
+      const form = source?.localName === "form" ? source : submitter?.form;
+      if (form) {
+        const { passed } = state;
+        const going = passed?.form === form && !passed.gone;
+        if (!going && !judge(event, form, submitter, true)) {
+          return;
+        }
+        if (state.passed?.form === form) {
+          state.passed.gone = true;
+          // Its script may have changed where it goes since it was judged.
+          if (to.origin + to.pathname !== state.passed.address) {
+            stop(event, { submits: to.origin + to.pathname });
+          }
+          return;
+        }
+      } else if (event.formData) {
+        stop(event, { submits: to.origin });
         return;
       }
-      if (verdict.error) {
-        stopped = verdict;
-        return;
+      if (!allowed.includes(to.origin)) {
+        stop(event, inFrame ? { goes: url } : { leavesTo: url });
       }
-      stopped = { held: said + verdict.clause, why: verdict.why };
-      stoppedSubmit = {
-        said,
-        held: stopped.held,
-        form: event.target,
-        submitter: event.submitter,
-      };
-    };
-    // A submit is not heard outside the shadow root it happens in.
-    const roots = reachedFrom(element).map((e) => e.getRootNode());
-    const places = new Set([
-      window,
-      element.ownerDocument.defaultView,
-      ...roots.filter((root) => root.host),
-    ]);
-    for (const place of places) {
-      place.addEventListener("submit", onSubmit, true);
     }
-    const changed = await watching(element, action);
-    for (const place of places) {
-      place.removeEventListener("submit", onSubmit, true);
+
+    const heard = { capture: true, signal: end.signal };
+    for (const place of [window, ...placesIn(document)]) {
+      place.addEventListener("submit", onSubmit, heard);
+      place.navigation?.addEventListener(
+        "navigate",
+        (event) => onNavigate(event, place !== window),
+        heard,
+      );
+      for (const type of ["pointerdown", "keydown"]) {
+        place.addEventListener(
+          type,
+          (event) => event.isTrusted && end.abort(),
+          heard,
+        );
+      }
+    }
+    return state;
+  }
+
+  // What to tell of something stopped that nobody is asked about.
+  function noteOf({ error, submits, goes, leavesTo, held }) {
+    const tried =
+      held ??
+      (error
+        ? "submit a form"
+        : submits
+          ? `submit a form to ${submits}`
+          : `go to ${goes ?? leavesTo}`);
+    return {
+      note:
+        `the page then tried to ${tried} by itself, which was stopped: ` +
+        "the user can do that",
+    };
+  }
+
+  // Does `action` on element under watchOver's eye, and returns {changed};
+  // or {held, why}, {leavesTo} or {error} when it set off something that
+  // needs the user, which is then stopped.
+  async function guarded(element, terms, action) {
+    // Without these events nothing could be stopped that is not foreseen.
+    if (!("sourceElement" in (window.NavigateEvent?.prototype ?? {}))) {
+      return { error: "acting in a page needs Firefox 147 or later" };
+    }
+    const state = watchOver(element, terms);
+    const changed = await watching(element, () => {
+      state.acting = true;
+      try {
+        action();
+      } finally {
+        state.acting = false;
+      }
+    });
+    const { stopped, passed } = state;
+    state.attending = false;
+    state.stopped = null;
+    if (stopped && (passed || stopped.submits || stopped.goes)) {
+      return { changed: true, ...noteOf(stopped) };
     }
     return stopped ?? { changed };
   }
 
-  // The submit that guarded stopped last: {said, held, form, submitter}.
-  let stoppedSubmit = null;
-
-  // Lets the stopped submit go on, once the user has allowed it as it was
-  // told to them. The page's own handler ran when it was stopped, and must
-  // not run twice.
-  async function resumeSubmit({ said, form, submitter }, terms) {
-    const outcome = await guarded(form, said, terms, () =>
-      form.requestSubmit(submitter?.form === form ? submitter : null),
+  // Lets the stopped submit go on, once the user has allowed it. The page's
+  // own handler ran when it was stopped, and must not run twice.
+  async function resume(_element, { allowed, approved }) {
+    const waiting = stoppedSubmit;
+    stoppedSubmit = null;
+    if (!approved || waiting?.held !== approved) {
+      return { error: "no submit waits here" };
+    }
+    const { form, submitter, bare } = waiting;
+    if (!form.isConnected) {
+      return { error: "the form is gone: read the page again" };
+    }
+    const by = submitter?.form === form ? submitter : null;
+    const place = judgeSubmit(form, by, allowed)?.place;
+    if (`submit a form to ${place}` !== approved) {
+      return { error: "the form has changed: read the page again" };
+    }
+    const checks = !bare && !form.noValidate && !by?.formNoValidate;
+    if (checks && !form.checkValidity()) {
+      return { error: "the form is not filled in as its page wants it" };
+    }
+    const terms = {
+      said: approved,
+      form,
+      allowed,
+      approved: `${approved}, which submits a form to ${place}`,
+    };
+    const outcome = await guarded(form, terms, () =>
+      bare
+        ? HTMLFormElement.prototype.submit.call(form)
+        : form.requestSubmit(by),
     );
-    return { done: `did: ${terms.approved}`, ...outcome };
-  }
-
-  // Whether the user has allowed `said`, with where it submits a form to.
-  // One that the page's script submits is known only after a first try, so
-  // approved may then say more than what is foreseen.
-  function isApproved(approved, said, clause) {
-    return (
-      approved === said + clause ||
-      (clause === "" && approved?.startsWith(`${said}, which submits a form`))
-    );
+    return { done: `did: ${approved}`, ...outcome };
   }
 
   function deepElementAt(view, x, y) {
@@ -884,13 +1205,23 @@ globalThis.tabctlPage ??= (() => {
     }
   }
 
-  function contains(outer, inner) {
-    for (let node = inner; node; node = node.parentNode ?? node.host) {
+  const contains = (outer, inner) => {
+    for (let node = inner; node; node = outwards(node)) {
       if (node === outer) {
         return true;
       }
     }
     return false;
+  };
+
+  // The box of an element, or of what is in one that has none itself.
+  function boxOf(element) {
+    if (getComputedStyle(element).display !== "contents") {
+      return element.getBoundingClientRect();
+    }
+    const range = element.ownerDocument.createRange();
+    range.selectNodeContents(element);
+    return range.getBoundingClientRect();
   }
 
   // The element to press for `element` and the point to press it at, or
@@ -907,8 +1238,8 @@ globalThis.tabctlPage ??= (() => {
     }
     const view = target.ownerDocument.defaultView;
     target.scrollIntoView({ block: "nearest", behavior: "instant" });
-    const box = target.getBoundingClientRect();
-    if (!box.width || !box.height || !target.checkVisibility()) {
+    const box = boxOf(target);
+    if (!box.width || !box.height) {
       return { error: `${describe(element)} is not visible` };
     }
     const x = Math.min(box.left + box.width / 2, view.innerWidth - 1);
@@ -971,7 +1302,7 @@ globalThis.tabctlPage ??= (() => {
     if (reached.some((e) => e.localName === "input" && e.type === "file")) {
       return { error: "choosing files is left to the user" };
     }
-    const link = linkAmong(reached);
+    const link = reached.find((e) => e.matches(":any-link"));
     const address = link ? addressOf(link) : null;
     if (link && !/^(https?|javascript):/.test(address)) {
       return { error: `the link leads out of the page, to ${address}` };
@@ -988,16 +1319,30 @@ globalThis.tabctlPage ??= (() => {
         return { leavesTo: address };
       }
     }
-    const said = `click ${describe(element)}`;
-    const { error, clause, why } = judgeClick(element, point.target, allowed);
+    // What is really pressed may be something inside the element.
+    const pressed = pressedIn(reached);
+    const nameFor = (e) => nameOf(e) || contentName(e);
+    const inner =
+      pressed &&
+      pressed !== element &&
+      contains(element, pressed) &&
+      nameFor(pressed) !== nameFor(element);
+    const said =
+      `click ${describe(element)}` +
+      (inner ? `, on its ${describe(pressed)}` : "");
+    const { error, form, clause, why } = judgeClick(
+      element,
+      point.target,
+      allowed,
+    );
     if (error) {
       return { error };
     }
-    if (why && !isApproved(approved, said, clause)) {
+    if (why && approved !== said + clause) {
       return { held: said + clause, why };
     }
-    const terms = { allowed, approved };
-    const outcome = await guarded(element, said, terms, () => press(point));
+    const terms = { said, form, allowed, approved };
+    const outcome = await guarded(element, terms, () => press(point));
     const role = roleOf(element);
     const now = ["checkbox", "radio", "switch"].includes(role)
       ? `, now ${statesOf(element, role)[0]}`
@@ -1053,7 +1398,6 @@ globalThis.tabctlPage ??= (() => {
         new InputEvent("input", { ...typing, cancelable: false }),
       );
     }
-    await pause(NOTICE_MS);
   }
 
   async function type(element, { text, append, allowed }) {
@@ -1071,35 +1415,39 @@ globalThis.tabctlPage ??= (() => {
       return { error: `${describe(element)} cannot be edited` };
     }
     const done = `typed into ${describe(element)}`;
-    if (element.isContentEditable) {
-      await setRichText(element, text, append);
-      if (!squash(element.innerText).includes(squash(text))) {
-        return {
-          error:
-            `${describe(element)} did not take the text: some editors ` +
-            "ignore scripted typing, and then the user has to type it",
-        };
-      }
-      return { done, changed: true };
-    }
-    const wanted = append ? element.value + text : text;
+    const rich = element.isContentEditable;
+    const wanted = append && !rich ? element.value + text : text;
     // Typing in one is never approved: a page that submits on it would
     // submit half-filled forms.
-    const outcome = await guarded(element, "", { allowed }, () =>
-      setText(element, wanted),
-    );
-    if (outcome.held || outcome.error) {
+    const outcome = await guarded(element, { said: done, allowed }, () => {
+      if (rich) {
+        setRichText(element, text, append);
+      } else {
+        setText(element, wanted);
+      }
+    });
+    if (outcome.held) {
       return {
         error:
           `typing into ${describe(element)} submits a form, which was ` +
           "stopped: the user has to fill it in",
       };
     }
-    if (element.value === "" && wanted !== "") {
-      return { error: `${describe(element)} did not take the text` };
+    if (outcome.error || outcome.leavesTo) {
+      return outcome;
     }
-    const reads = element.value === wanted ? null : element.value;
-    return { done, changed: true, reads };
+    const taken = rich
+      ? squash(element.innerText).includes(squash(text))
+      : element.value !== "" || wanted === "";
+    if (!taken) {
+      return {
+        error:
+          `${describe(element)} did not take the text: some editors ` +
+          "ignore scripted typing, and then the user has to type it",
+      };
+    }
+    const reads = rich || element.value === wanted ? null : element.value;
+    return { done, reads, ...outcome, changed: true };
   }
 
   async function select(element, { option, allowed, approved }) {
@@ -1122,8 +1470,13 @@ globalThis.tabctlPage ??= (() => {
     }
     const label = `"${cut(squash(choice.label), SAID_LIMIT)}"`;
     const said = `choose ${label} in ${describe(element)}`;
-    const terms = { allowed, approved };
-    const outcome = await guarded(element, said, terms, () => {
+    // With a button beside the list, choosing does nothing yet.
+    const waits = element.form && defaultButton(element.form);
+    if (!waits && SAYS.entry(squash(choice.label)) && approved !== said) {
+      return { held: said, why: NAMED };
+    }
+    const terms = { said, allowed, approved };
+    const outcome = await guarded(element, terms, () => {
       element.focus({ preventScroll: true });
       if (element.multiple) {
         choice.selected = true;
@@ -1209,12 +1562,12 @@ globalThis.tabctlPage ??= (() => {
     }
   }
 
-  async function pressKey(given, { key, allowed, approved }) {
+  async function pressKey(element, { key, allowed, approved }) {
     if (!Object.hasOwn(KEYS, key)) {
       return { error: `no such key: ${key}` };
     }
-    const element = given ?? focused();
     const said = `press ${key} in ${describe(element)}`;
+    let form = null;
     if (key === "Enter") {
       // Elsewhere Enter is a click by another name, and may reach a field's
       // own handler for sending.
@@ -1225,13 +1578,15 @@ globalThis.tabctlPage ??= (() => {
             "to press, or name the field",
         };
       }
-      const { error, clause, why } = judgeEnter(element, allowed);
-      if (error) {
-        return { error };
+      const verdict = judgeEnter(element, allowed);
+      if (verdict.error) {
+        return verdict;
       }
-      if (why && !isApproved(approved, said, clause)) {
+      const { clause, why } = verdict;
+      if (why && approved !== said + clause) {
         return { held: said + clause, why };
       }
+      form = verdict.form;
     }
     const init = {
       key,
@@ -1242,8 +1597,8 @@ globalThis.tabctlPage ??= (() => {
       cancelable: true,
       composed: true,
     };
-    const terms = { allowed, approved };
-    const outcome = await guarded(element, said, terms, () => {
+    const terms = { said, form, allowed, approved };
+    const outcome = await guarded(element, terms, () => {
       element.focus?.({ preventScroll: true });
       const goesOn =
         element.dispatchEvent(new KeyboardEvent("keydown", init)) &&
@@ -1270,25 +1625,38 @@ globalThis.tabctlPage ??= (() => {
     }
   }
 
-  const ACTIONS = { click, type, select, scroll, press: pressKey };
+  const ACTIONS = { click, type, select, scroll, press: pressKey, resume };
+  let acting = false;
 
-  function act({ kind, ref, ...request }) {
-    const element = ref ? resolve(ref) : null;
+  async function act({ kind, ref, ...request }) {
+    // One at a time, so that what follows an action is that action's.
+    if (acting) {
+      return { error: "another action is still running in this tab" };
+    }
+    const action = lookUp(ACTIONS, kind);
+    if (!action) {
+      return { error: `unknown action: ${kind}` };
+    }
+    const element = ref
+      ? resolve(ref)
+      : kind === "press"
+        ? focused()
+        : null;
     if (ref && !element) {
       return {
         error: `no element ${ref} on the page now: read the page again`,
       };
     }
-    const { approved } = request;
-    const waiting = stoppedSubmit;
-    stoppedSubmit = null;
-    if (approved && waiting?.held === approved && waiting.form.isConnected) {
-      return resumeSubmit(waiting, request);
+    acting = true;
+    try {
+      const result = await action(element, request);
+      // What has the focus now may not have it once the user answers.
+      return result.held && element
+        ? { ...result, ref: refOf(element) }
+        : result;
+    } finally {
+      acting = false;
     }
-    const action = lookUp(ACTIONS, kind);
-    return action
-      ? action(element, request)
-      : { error: `unknown action: ${kind}` };
   }
 
   // Each call says from which number new references may go on, and
@@ -1305,5 +1673,10 @@ globalThis.tabctlPage ??= (() => {
     }
   };
 
-  return { read: numbered(read), check: numbered(check), act: numbered(act) };
+  return {
+    read: numbered(read),
+    check: numbered(check),
+    act: numbered(act),
+    release,
+  };
 })();

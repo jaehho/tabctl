@@ -26,16 +26,41 @@ const ALLOW_MS = 60000;
 //   seen: the fingerprint of the page as last read,
 //   question: what waits for the user's answer, or null; allowedAt is when
 //     they pressed Allow on it,
+//   note: what the page tried by itself after the last action, and that it
+//     was stopped, or null,
 //   answer: {id, allowed, result} for the question answered last, or null;
 //     running while what they allowed is still being done }
 const handed = new Map();
 let lastQuestionId = 0;
+
+// The tab that a tabctl command brought to the front last: {tabId, at}.
+let shown = null;
+let lastCommandAt = 0;
+const SHOWN_MS = 2000;
+
+// background.js calls this for each command that may show another tab.
+function noteCommand() {
+  lastCommandAt = Date.now();
+}
+
+browser.tabs.onActivated.addListener(({ tabId }) => {
+  if (Date.now() - lastCommandAt < SHOWN_MS) {
+    shown = { tabId, at: Date.now() };
+  }
+});
 
 // --- Handing over and taking back ---
 
 browser.action.onClicked.addListener((tab) => {
   if (handed.has(tab.id)) {
     takeBack(tab.id);
+  } else if (tab.id === shown?.tabId && Date.now() - shown.at < SHOWN_MS) {
+    // The click was likely meant for the tab that was here before.
+    browser.action.setBadgeText({ tabId: tab.id, text: "!" });
+    browser.action.setTitle({
+      tabId: tab.id,
+      title: "tabctl has only just shown this tab: click again to hand it over",
+    });
   } else {
     handOver(tab);
   }
@@ -71,6 +96,7 @@ async function handOver(tab) {
     nextRef: 1,
     seen: null,
     question: null,
+    note: null,
     answer: null,
   };
   handed.set(tab.id, entry);
@@ -101,6 +127,14 @@ async function takeBack(tabId, { restore = true } = {}) {
   }
   handed.delete(tabId);
   showState(tabId);
+  // What page.js still stops in the page is the user's business again.
+  browser.scripting
+    .executeScript({
+      target: { tabId },
+      injectImmediately: true,
+      func: () => globalThis.tabctlPage?.release(),
+    })
+    .catch(() => {});
   if (!restore) {
     return;
   }
@@ -308,6 +342,13 @@ function hold(tabId, entry, question) {
 // cannot send messages here, but the extension's own script in a page can,
 // and only the panel speaks for the user.
 browser.runtime.onMessage.addListener((message, sender) => {
+  if (sender.tab && message.what === "stopped") {
+    const entry = handed.get(sender.tab.id);
+    if (entry) {
+      entry.note = message.note;
+    }
+    return undefined;
+  }
   const panel = browser.runtime.getURL("ask.html");
   if (sender.tab || !sender.url?.startsWith(panel)) {
     return undefined;
@@ -406,8 +447,10 @@ async function settle(tabId) {
         question.request,
         question.approves,
       );
-      if (result.held || result.leavesTo) {
-        throw new Error("the page changed what the user allowed: read it again");
+      // What they allowed led to something else that needs them, or the
+      // page has changed so that it is no longer the same.
+      if (await askFurther(tabId, entry, question.request, result)) {
+        return;
       }
     }
   } catch (error) {
@@ -458,6 +501,7 @@ async function stateOf(tabId, entry) {
     loading: tab.status === "loading",
     access: await mayEnter(entry, siteOf(tab.url)),
     question: question && describeQuestion(question),
+    note: entry.note,
     answer,
   };
 }
@@ -601,22 +645,36 @@ async function actOnPage({ tabId: asked, ...request }) {
         "(`tabctl page cancel` withdraws the question)",
     );
   }
+  entry.note = null;
   const result = await actInPage(tabId, entry, request);
+  return (
+    (await askFurther(tabId, entry, request, result)) ?? {
+      ...result,
+      ...(await stateOf(tabId, entry)),
+    }
+  );
+}
+
+// Asks the user when an action's result says that it needs them; null when
+// it does not.
+async function askFurther(tabId, entry, request, result) {
   if (result.leavesTo) {
     return askToGo(tabId, entry, result.leavesTo);
   }
-  if (result.held) {
-    const { url } = await browser.tabs.get(tabId);
-    return hold(tabId, entry, {
-      kind: "act",
-      text: `${result.held} (on ${siteOf(url)})`,
-      why: result.why,
-      page: pageOf(url),
-      approves: result.held,
-      request,
-    });
+  if (!result.held) {
+    return null;
   }
-  return { ...result, ...(await stateOf(tabId, entry)) };
+  const { url } = await browser.tabs.get(tabId);
+  return hold(tabId, entry, {
+    kind: "act",
+    text: `${result.held} (on ${siteOf(url)})`,
+    why: result.why,
+    page: pageOf(url),
+    approves: result.held,
+    request: result.resumes
+      ? { kind: "resume" }
+      : { ...request, ref: result.ref ?? request.ref },
+  });
 }
 
 // approved is what the user has allowed, in the words the panel showed.
@@ -628,9 +686,11 @@ async function actInPage(tabId, entry, request, approved = null) {
     allowed: [...entry.origins],
     approved,
   });
+  entry.note = result?.note ?? entry.note;
   // Only a page that was unloaded gives no result, so the act was done.
   const { kind, key = "", ref = "" } = request;
-  const done = `${kind} ${key || ref}: done, and the tab left the page`;
+  const what = approved ?? `${kind} ${key || ref}`;
+  const done = `did: ${what}, and the tab left the page`;
   return result ?? { done, changed: true };
 }
 
@@ -658,6 +718,7 @@ async function goTo({ tabId: asked, url }) {
   if (entry.question?.kind !== "arrived") {
     entry.question = null;
   }
+  entry.note = null;
   await browser.tabs.update(tabId, { url });
   return stateOf(tabId, entry);
 }
