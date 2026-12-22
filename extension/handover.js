@@ -25,7 +25,8 @@ const ALLOW_MS = 60000;
 //     a reference from an earlier page never names an element of a later one,
 //   seen: the fingerprint of the page as last read,
 //   question: what waits for the user's answer, or null; allowedAt is when
-//     they pressed Allow on it,
+//     they pressed Allow on it, and untold is set while the command line
+//     has not heard yet that an earlier Allow has led to it,
 //   note: what the page tried by itself after the last action, and that it
 //     was stopped, or null,
 //   answer: {id, allowed, result} for the question answered last, or null;
@@ -499,6 +500,7 @@ async function settle(tabId) {
       // What they allowed led to something else that needs them, or the
       // page has changed so that it is no longer the same.
       if (await askFurther(tabId, entry, question.request, result)) {
+        entry.question.untold = true;
         return;
       }
     }
@@ -662,9 +664,13 @@ async function readPage({ tabId: asked, controls = false }) {
 
 // Whether the page differs from the one last read, and whether it holds
 // `text`: what `tabctl page wait` asks for again and again.
-async function checkPage({ tabId: asked, text = null }) {
+async function checkPage({ tabId: asked, text = null, answer = false }) {
   const [tabId, entry] = handedTab(asked);
   const state = await stateOf(tabId, entry);
+  if (answer && entry.question?.untold) {
+    entry.question.untold = false;
+    return { ...state, further: true };
+  }
   if (!state.access) {
     return state;
   }

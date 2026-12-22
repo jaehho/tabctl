@@ -426,18 +426,17 @@ def is_settled(now: dict, before: dict | None) -> bool:
 
 
 def wait_for_page(args: argparse.Namespace, ask: Ask) -> int:
-    request = {"tabId": args.tab, "text": args.text or args.gone}
-    asked = None
+    request = {
+        "tabId": args.tab,
+        "text": args.text or args.gone,
+        "answer": args.answer,
+    }
 
     def done(now: dict, before: dict | None) -> bool:
-        nonlocal asked
         if args.answer:
-            question = now["question"]
-            asked = asked or question
             running = (now["answer"] or {}).get("running")
-            if question:
-                return question["id"] != asked["id"]
-            return not running
+            waits = now["question"] is not None or running
+            return now.get("further", False) or not waits
         if args.url is not None:
             return fnmatchcase(now["url"], args.url)
         if not now["access"] or args.text is not None:

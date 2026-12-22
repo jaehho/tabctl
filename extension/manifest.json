@@ -17,7 +17,7 @@
   "permissions": ["nativeMessaging", "tabs", "tabGroups", "scripting"],
   "optional_host_permissions": ["http://*/*", "https://*/*"],
   "action": {
-    "default_title": "Hand this tab over to agents",
+    "default_title": "Hand this tab over to agents (only on a site you trust: tabctl cannot hold back what its own scripts do)",
     "default_icon": "icon.svg",
     "default_area": "navbar"
   },
