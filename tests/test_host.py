@@ -84,8 +84,8 @@ class Host(unittest.TestCase):
         self.assertEqual(results, [[42]])
 
     def start_page_command(self, host, command: str, asking) -> dict:
-        """The request that the extension gets for a command from asking,
-        a pool, and the future of what the CLI gets."""
+        """The request that the extension gets for a command that the
+        pool `asking` runs, and the future of what the CLI gets."""
         with mock.patch.dict(os.environ, CLAUDE_CODE_SESSION_ID="s1"):
             asked = asking.submit(
                 send_request, self.sock, command, {"tabId": 3}
@@ -129,7 +129,9 @@ class Host(unittest.TestCase):
             host.say({"event": "log", "request": number, "entry": {}})
             self.assertIn("not set up", host.hear()["error"])
             host.say({"id": number, "ok": True, "log": {"result": "done"}})
-            with self.assertRaisesRegex(TabctlError, "could not be recorded"):
+            with self.assertRaisesRegex(
+                TabctlError, "done, but this could not"
+            ):
                 asked.result()
 
     def test_heeds_only_what_the_extension_has_signed(self):

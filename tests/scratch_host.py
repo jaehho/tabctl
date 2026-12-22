@@ -55,8 +55,8 @@ class ScratchHost(subprocess.Popen):
         self.say_plain(self.seal(message))
 
     def hear(self) -> dict:
-        """The host's next message, which must be signed unless it is its
-        hello or one for the commands that are not about agents."""
+        """The host's next message, which must be signed unless it is
+        its hello or one for the commands that are not about agents."""
         message = read_frame(self.stdout)
         if "hello" in message:
             self.key = bytes.fromhex(message["key"])

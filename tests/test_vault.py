@@ -213,9 +213,9 @@ class HostVault(unittest.TestCase):
     def switch(self, host, *, on: bool = True) -> dict:
         """What the host says of its logins once they are read."""
         host.say({"event": "agents", "on": on})
+        self.assertEqual(host.hear(), {"logProblem": None})
         if not on:
             return {}
-        self.assertEqual(host.hear(), {"logProblem": None})
         self.assertEqual(host.hear()["vault"]["state"], "loading")
         return host.hear()["vault"]
 

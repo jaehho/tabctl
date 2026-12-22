@@ -41,6 +41,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
+from tabctl.host import encode_native  # noqa: E402
 from tests.test_vault import STUB, make_entry  # noqa: E402
 
 
@@ -1055,7 +1056,8 @@ def check_panel(env: dict, browser: Browser) -> None:
     start = datetime.now().astimezone().isoformat()
     time.sleep(1)
     page(env, "type", ref_of(text, "Your name"), "A" * 99, "--tab", tab)
-    strange = open_new(env, STRANGE)
+    # One that no other part has had allowed.
+    strange = open_new(env, "http://strange9-example.com")
     question = ref_of(page(env, "read", "--tab", strange), "Question")
     long = ("type", question, "B" * 99, "--tab", strange)
     page(env, *long, status=REFUSED)
@@ -1063,17 +1065,11 @@ def check_panel(env: dict, browser: Browser) -> None:
     of_record = ("log", "--file", str(record), "--since", start)
     out = page(env, *of_record, "--json")
     entries = [json.loads(line) for line in out.splitlines()]
-    done = [e.get("command") or e["result"] for e in entries]
-    assert done == [
-        "type",
-        "done",
-        "go",
-        "done",
-        "read",
-        "done",
-        "type",
-        "refused",
-    ]
+    asked = [e["command"] for e in entries if "command" in e]
+    ended = [e["result"] for e in entries if "result" in e]
+    # go looks at the page until it has loaded.
+    assert asked == ["type", "go", "check", "read", "type"], entries
+    assert ended == ["done"] * 4 + ["refused"], entries
     first, last = entries[0], entries[-2]
     assert first["element"] == 'textbox "Your name"', first
     assert first["address"] == f"{KNOWN}/form" and first["tab"] == tab, first
@@ -1089,6 +1085,69 @@ def check_panel(env: dict, browser: Browser) -> None:
 
 
 # In this order: only the first begins with agents switched off.
+def find_pipe(env: dict) -> Path:
+    """Firefox's end of the pipe that the host writes to, which any
+    program of the same user can open."""
+    pipe = (Path(env["HOME"]).parent / "pipe").read_text().strip()
+    (host,) = base.find_hosts(env)
+    stat = Path(f"/proc/{host}/stat").read_text()
+    firefox = stat.rpartition(")")[2].split()[1]
+    return next(
+        fd
+        for fd in Path(f"/proc/{firefox}/fd").iterdir()
+        if fd.is_symlink() and str(fd.readlink()) == pipe
+    )
+
+
+def check_record(env: dict, browser: Browser) -> None:
+    """What an agent with a shell tries against the record."""
+    record = Path(env["HOME"]).parent / "log.jsonl"
+    away = "http://known-example.com/form?forged=1"
+    go = {"id": 9000, "cmd": "page-go", "args": {"url": away}}
+    forged = (
+        go,
+        {"hello": "9", "key": "00" * 32},
+        {"n": 9000, "sealed": json.dumps(go), "mac": "00" * 32},
+        {"logged": 9000},
+    )
+    with find_pipe(env).open("wb", buffering=0) as pipe:
+        for message in forged:
+            pipe.write(encode_native(message))
+    page(env, "ls")
+    assert away not in base.tabctl(env, "ls"), "a forged message was heeded"
+    print("ok: only the host itself is heeded")
+
+    before = record.read_text()
+    record.chmod(0)
+    said = page(env, "go", away, status=1)
+    assert "cannot be written to the record" in said, said
+    assert away not in base.tabctl(env, "ls"), "done without an entry"
+    said = browser.open_panel()
+    assert "Agents can do nothing" in said, said
+    browser.close_panel()
+    record.chmod(0o600)
+    assert record.read_text() == before
+    page(env, "go", away)
+    assert away in record.read_text().removeprefix(before)
+    print("ok: what cannot be written down is not done")
+
+    (host,) = base.find_hosts(env)
+    os.kill(host, signal.SIGKILL)
+    wait_for("the switch", lambda: browser.badge() == "", 5)
+    wait_for(
+        "another host",
+        lambda: base.run_tabctl(env, "ls").returncode == 0,
+        15,
+    )
+    assert "switched off" in page(env, "ls", status=1)
+    said = browser.open_panel()
+    assert "native host stopped" in said, said
+    browser.close_panel()
+    switch_on(browser)
+    page(env, "ls")
+    print("ok: a new host finds agents switched off")
+
+
 PARTS = {
     "switch": check_switch,
     "read": check_read,
@@ -1098,6 +1157,7 @@ PARTS = {
     "strange": check_strange,
     "login": check_login,
     "panel": check_panel,
+    "record": check_record,
 }
 
 
@@ -1128,7 +1188,8 @@ def prepare(scratch: Path, proxy_port: int) -> dict:
     host = scratch / "bin" / "tabctl-native-host"
     host.unlink()
     host.write_text(
-        f"#!/bin/sh\nexec /usr/bin/python3 {ROOT}/tests/scratch_host.py "
+        f"#!/bin/sh\nreadlink /proc/$$/fd/1 > {scratch}/pipe\n"
+        f"exec /usr/bin/python3 {ROOT}/tests/scratch_host.py "
         f'{scratch}/log.jsonl native-host "$@"\n'
     )
     host.chmod(0o700)

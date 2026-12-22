@@ -177,8 +177,10 @@ async def answer_request(
         try:
             log.end(request_id, reply.pop("log", unsaid))
         except LogError as error:
-            problem = f"how the command ended could not be recorded: {error}"
-            return {"ok": False, "error": problem}
+            # A command that failed says why itself.
+            if reply.get("ok"):
+                problem = f"done, but this could not be recorded: {error}"
+                return {"ok": False, "error": problem}
     return reply
 
 
