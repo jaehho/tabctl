@@ -341,13 +341,13 @@ def read_page(args: argparse.Namespace, ask: Ask) -> int:
     return report(args, page, fenced)
 
 
-def act(ask: Ask, request: dict) -> dict:
-    """Have the page's action done, once the user is not at work in the
+def act(ask: Ask, request: dict, command: str = "page-act") -> dict:
+    """Have an action done, once the user is not at work in the
     page, which Firefox counts for 5 s from their last click or key."""
     end = time.monotonic() + USER_WAIT_S
     while True:
         try:
-            return ask("page-act", request)
+            return ask(command, request)
         except TabctlError as error:
             at_work = "the user is at work" in str(error)
             if not at_work or time.monotonic() >= end:
@@ -384,7 +384,7 @@ def scroll_page(args: argparse.Namespace, ask: Ask) -> int:
 
 
 def go_to(args: argparse.Namespace, ask: Ask) -> int:
-    before = ask("page-go", {"tabId": args.tab, "url": args.url})
+    before = act(ask, {"tabId": args.tab, "url": args.url}, "page-go")
     if "held" in before:
         return report(args, before, "")
     state = poll(

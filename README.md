@@ -109,6 +109,7 @@ tabctl page cancel                # withdraw what waits for you
 
 - click something whose name says that it sends, publishes, buys, pays or deletes, in English, Portuguese, Spanish, French, German or Korean;
 - submit a form that is not a search, or press Enter in a text field that is not a search field;
+- do anything for the first time in a page with an embedded frame that may send the whole tab elsewhere (a sandboxed one with `allow-top-navigation`), since Firefox does not announce that;
 - go to a site you have not allowed in that tab, or send a form there, by an address, a link or whatever a click sets off in the page. Each host and port counts as a site of its own.
 
 A server that redirects, and a page that sends the tab on as it loads, as single sign-on does, are not held back, also when an agent opened that page. If the tab ends up on a site you have not allowed, the agent can neither read nor act there until you allow it.

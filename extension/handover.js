@@ -59,8 +59,11 @@ browser.windows.onFocusChanged.addListener(async (windowId) => {
   }
 });
 
+let handedClosedAt = 0;
+
 browser.tabs.onActivated.addListener(({ tabId }) => {
-  if (Date.now() - lastCommandAt < SHOWN_MS) {
+  const now = Date.now();
+  if (now - lastCommandAt < SHOWN_MS || now - handedClosedAt < SHOWN_MS) {
     noteShown(tabId);
   }
 });
@@ -176,9 +179,28 @@ async function takeBack(tabId, { restore = true } = {}) {
   }
 }
 
-browser.tabs.onRemoved.addListener((tabId) => {
-  handed.delete(tabId);
+browser.tabs.onRemoved.addListener(async (tabId, { windowId }) => {
+  if (!handed.delete(tabId)) {
+    return;
+  }
   listenInFrames();
+  // Its page may have closed it just as the user was to take it back. The
+  // next tab comes forward before this event or after it.
+  handedClosedAt = Date.now();
+  const [tab] = await browser.tabs
+    .query({ active: true, windowId })
+    .catch(() => []);
+  if (tab) {
+    noteShown(tab.id);
+  }
+});
+
+// Firefox puts an update off until this reloads. The functions that page.js
+// has put in a page's place would stop working with the old version.
+browser.runtime.onUpdateAvailable.addListener(async () => {
+  await Promise.all([...handed.keys()].map((tabId) => takeBack(tabId)));
+  // A page that shows a dialog does not answer, so this waits for none.
+  setTimeout(() => browser.runtime.reload(), 1000);
 });
 
 // Has frames.js run in new frames of the sites that agents work on, and
@@ -794,6 +816,16 @@ async function goTo({ tabId: asked, url }) {
   }
   if (entry.question?.kind !== "arrived") {
     entry.question = null;
+  }
+  const [{ result: isUserAtWork } = {}] = await browser.scripting
+    .executeScript({
+      target: { tabId },
+      injectImmediately: true,
+      func: () => navigator.userActivation?.isActive === true,
+    })
+    .catch(() => []);
+  if (isUserAtWork) {
+    throw new Error("the user is at work in this page: try again shortly");
   }
   entry.note = null;
   await browser.tabs.update(tabId, { url });

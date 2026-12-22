@@ -99,7 +99,8 @@ async function receive(port, message) {
     if (!handler) {
       throw new Error(`unknown command: ${cmd}`);
     }
-    if (!(cmd in PAGE_HANDLERS)) {
+    // An act may close the tab too.
+    if (!(cmd in PAGE_HANDLERS) || cmd === "page-act") {
       noteCommand(); // handover.js
     }
     port.postMessage({ id, ok: true, result: await handler(args ?? {}) });

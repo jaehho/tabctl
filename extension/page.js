@@ -115,6 +115,7 @@ globalThis.tabctlPage ??= (() => {
   ]);
   const NAME_LIMIT = 200;
   const SAID_LIMIT = 80;
+  const AROUND_DEPTH = 40;
   const AROUND_ENOUGH = 60;
   const AROUND_LIMIT = 200;
   const VALUE_LIMIT = 2000;
@@ -337,18 +338,52 @@ globalThis.tabctlPage ??= (() => {
     return cut(name, NAME_LIMIT);
   }
 
+  const BUTTONS =
+    "button, [role=button], [role=menuitem], input[type=submit], " +
+    "input[type=button]";
+
+  // Whether a part of the page says more than what its buttons say. A bare
+  // number may be a count.
+  function saysMore(node, element) {
+    let { text } = wordsIn(node);
+    for (const button of [element, ...node.querySelectorAll(BUTTONS)]) {
+      text = text.replace(contentName(button), "");
+    }
+    return /\p{L}/u.test(text);
+  }
+
+  // The heading that a part of the page stands under, "" when it has none
+  // or holds it itself.
+  function headingOver(part) {
+    const HEADINGS = "h1, h2, h3, h4, h5, h6, [role=heading], legend, caption";
+    let node = part;
+    for (let i = 0; node && i < AROUND_DEPTH; i++) {
+      const over = [...node.querySelectorAll(HEADINGS)].filter(
+        (h) =>
+          part.compareDocumentPosition(h) & Node.DOCUMENT_POSITION_PRECEDING &&
+          h.checkVisibility(),
+      );
+      if (over.length > 0) {
+        return contentName(over.at(-1));
+      }
+      node = outwards(node);
+    }
+    return "";
+  }
+
   // The text around an element, by which a person tells one "Delete" from
-  // the next: its row's, or else that of the nearest part that says enough.
+  // the next: its row's, or else that of the nearest part that says enough,
+  // and the heading over it.
   function around(element) {
     const ROW =
       "li, tr, article, [role=row], [role=listitem], [role=article], " +
       "[role=option], [role=treeitem]";
     let part = null;
     let node = outwards(element);
-    for (let i = 0; node && node !== document.body && i < 10; i++) {
+    for (let i = 0; node && node !== document.body && i < AROUND_DEPTH; i++) {
       const { text } = wordsIn(node);
-      // A list of buttons has rows too, which say nothing but the button.
-      if (text !== contentName(element)) {
+      // A list of buttons has rows too, which say nothing but the buttons.
+      if (saysMore(node, element)) {
         part = node;
         if (node.matches(ROW) || text.length >= AROUND_ENOUGH) {
           const all = node.closest("tr, [role=row], article");
@@ -358,7 +393,10 @@ globalThis.tabctlPage ??= (() => {
       }
       node = outwards(node);
     }
-    const text = part ? [...givenNames(part), wordsIn(part).text].join(" ") : "";
+    const words = part
+      ? [headingOver(part), ...givenNames(part), wordsIn(part).text]
+      : [headingOver(element)];
+    const text = words.filter(Boolean).join(" ");
     return text ? `, in "${cut(plain(text), AROUND_LIMIT)}"` : "";
   }
 
@@ -831,8 +869,15 @@ globalThis.tabctlPage ??= (() => {
     ) {
       return false;
     }
-    if (marked || fields.some(isSearchField)) {
+    const typed = fields.filter((f) => f.type !== "hidden" && isTypedIn(f));
+    if (marked) {
       return true;
+    }
+    if (typed.length > 0 && typed.every(isSearchField)) {
+      // "Add member" beside a field to look one up does more than search.
+      const button = fields.find(isSubmitter);
+      const says = button ? nameOf(button) || contentName(button) : "";
+      return !/\p{L}/u.test(says) || SEARCHES.test(says) || GOES.test(says);
     }
     // GET alone does not say that a form only searches: its script may send
     // it another way. Without a text field it only filters.
@@ -840,7 +885,7 @@ globalThis.tabctlPage ??= (() => {
     const isSaid = [action, form.id, form.name, nameOf(form)].some((said) =>
       SEARCHES.test(said),
     );
-    if (fields.some(isTypedIn) && !isSaid) {
+    if (typed.length > 0 && !isSaid) {
       return false;
     }
     return (
@@ -849,8 +894,9 @@ globalThis.tabctlPage ??= (() => {
     );
   }
 
+  const GOES = /^(go|ok|apply|show|view|submit|anzeigen|los|ir|aplicar|ver|voir|적용|확인|보기)$/i;
   const SEARCHES =
-    /search|query|find|filter|keyword|look ?up|buscar|pesquis|procur|recherch|such|filtr|검색|찾/i;
+    /search|query|find|filter|keyword|look ?up|buscar|pesquis|procur|recherch|suche|suchb|suchw|filtr|검색|찾/i;
 
   function isSearchField(element) {
     const names = [element.name, element.id, element.placeholder];
@@ -1262,7 +1308,17 @@ globalThis.tabctlPage ??= (() => {
       }
       const isSame = formData
         ? asData(formData) === asData(gathered.formData)
-        : destination.url.split(/[?#]/)[0] === gathered.to?.split(/[?#]/)[0];
+        : gathered.method !== "post" &&
+          destination.url.split(/[?#]/)[0] === gathered.to?.split(/[?#]/)[0] &&
+          URL.parse(destination.url)?.search.slice(1) ===
+            String(
+              new URLSearchParams(
+                [...gathered.formData].map(([name, value]) => [
+                  name,
+                  value.name ?? value,
+                ]),
+              ),
+            );
       return isSame ? gathered.form : null;
     }
 
@@ -1298,7 +1354,8 @@ globalThis.tabctlPage ??= (() => {
       const { formData } = event;
       const submitter = submitting?.form === form ? submitting.submitter : null;
       const verdict = judgeSubmit(form, submitter, allowed);
-      gathered = { form, formData, to: verdict?.to };
+      const { to, method } = verdict ?? {};
+      gathered = { form, formData, to, method };
       if (isUsersOwn()) {
         theirs.add(form);
         return;
@@ -1440,9 +1497,11 @@ globalThis.tabctlPage ??= (() => {
       const isInherited = !Object.hasOwn(owner, name);
       const wrapper = exportFunction(make(own), view);
       owner[name] = wrapper;
+      // What the page gets is not the same object as `wrapper`.
+      const placed = owner[name];
       signal.addEventListener("abort", () => {
         try {
-          if (owner[name] !== wrapper) {
+          if (owner[name] !== placed) {
             return;
           }
           if (isInherited) {
@@ -1459,8 +1518,14 @@ globalThis.tabctlPage ??= (() => {
     // What no event tells of, or tells too late.
     function wrapIn(view) {
       const page = view.wrappedJSObject;
-      // Only the user can answer these.
+      // Only the user can answer these, unless they are the page's own.
       for (const name of ["confirm", "prompt"]) {
+        const isFirefoxs = Function.prototype.toString
+          .call(page[name])
+          .startsWith(`function ${name}() {\n    [native code]`);
+        if (!isFirefoxs) {
+          continue;
+        }
         wrap(view, page, name, (own) => (...given) => {
           const answer = own.call(page, ...given);
           if (answer !== false && answer !== null) {
@@ -1674,11 +1739,28 @@ globalThis.tabctlPage ??= (() => {
   // Does `action` on element under watchOver's eye, and returns {changed};
   // or {held, why}, {leavesTo} or {error} when it set off something that
   // needs the user, which is then stopped.
+  // Frames that the user has let an agent act beside. The page lets them
+  // send the tab anywhere, and Firefox does not announce it.
+  const accepted = new WeakSet();
+  const MOVES =
+    "a frame in this page may send the tab to any site, which tabctl could " +
+    "not stop; asked once for this page";
+
   async function guarded(element, terms, action) {
     // Without these events nothing could be stopped that is not foreseen.
     if (!("sourceElement" in (window.NavigateEvent?.prototype ?? {}))) {
       return { error: "acting in a page needs Firefox 147 or later" };
     }
+    const movers = [...document.querySelectorAll("iframe[sandbox]")].filter(
+      (frame) =>
+        frame.sandbox.contains("allow-top-navigation") &&
+        !documentIn(frame) &&
+        !accepted.has(frame),
+    );
+    if (movers.length > 0 && !terms.approved) {
+      return { held: `${terms.said}, beside a frame that can move the tab`, why: MOVES };
+    }
+    movers.forEach((frame) => accepted.add(frame));
     if (terms.brief && guard && !guard.end.signal.aborted) {
       // It adds nothing to what is being watched already.
       return { changed: await watching(element, action) };
@@ -1696,7 +1778,7 @@ globalThis.tabctlPage ??= (() => {
     const { stopped, passed } = state;
     state.attending = false;
     state.stopped = null;
-    if (state.touched || terms.brief) {
+    if (state.touched) {
       release();
     }
     if (stopped && (passed || !(stopped.held || stopped.leavesTo || stopped.error))) {

@@ -215,6 +215,18 @@ CLICK = ("click",)
 ENTER = ("type", "x", "--enter")
 FAR = "OTHER/leak"
 HELD_WAYS = {
+    "With lookup": (
+        CLICK,
+        """<form onsubmit="note('sent'); return false">
+        <input aria-label="Full name"><input placeholder="Find your address">
+        <button>With lookup</button></form>""",
+    ),
+    "Add member": (
+        CLICK,
+        """<form onsubmit="note('sent'); return false">
+        <input placeholder="Search by name"><button>Add member</button>
+        </form>""",
+    ),
     "Built form": (
         CLICK,
         """<button type="button" onclick="const f =
@@ -449,6 +461,13 @@ STOPPED_WAYS = {
     ),
 }
 FREE_WAYS = {
+    "Use filter": (
+        CLICK,
+        """<form action="/free" onsubmit="note('Use filter');
+        return false"><input type="hidden" name="page" value="1"><select
+        name="s"><option>new</option></select><button>Use filter</button>
+        </form>""",
+    ),
     "Cancel": (
         CLICK,
         """<form method="dialog"><select><option>a</select>
@@ -607,6 +626,26 @@ LATER_PAGE = f"""<!doctype html><title>Later</title>
 
 
 # What the user does in the tab himself, after an agent has acted.
+TURNS_PAGE = """<!doctype html><title>Turns</title>
+<style>body { margin: 0; height: 9000px } #whose { width: 300px;
+  height: 80px }</style>
+<button id="whose" onclick="log.textContent = 'left ' + ['open', 'write']
+  .filter((f) => Object.hasOwn(document, f)) + '.'">Whose</button>
+<p id="log"></p><button>Next step</button>
+<form id="data" method="post"><input name="a" value="1"></form>
+<button onclick="new FormData(data); setTimeout(() => location.reload())"
+  >Save and reload</button>
+<form id="own" action="/sent" method="post"></form>
+<button onclick="if (confirm('Sure?')) own.submit()">Own dialog</button>
+<div><b>Spam offer</b><ul><li><button>Edit</button>
+  <button>Remove</button> 3</li></ul></div>
+<script>window.confirm = () => true;
+let far = 0; onscroll = () => { clearTimeout(far);
+  far = setTimeout(() => { location = "OTHER/leak" }, 900) }</script>"""
+MOVER_PAGE = """<!doctype html><title>Mover</title><button>Next step</button>
+<button>Step two</button>
+<iframe sandbox="allow-scripts allow-top-navigation" src="OTHER/widget"
+  ></iframe>"""
 MINE_PAGE = """<!doctype html><title>Mine</title>
 <style>button, iframe { position: absolute; left: 0; width: 300px;
   height: 80px; border: 0 }</style>
@@ -644,6 +683,8 @@ class Site(http.server.BaseHTTPRequestHandler):
         "/auto": '<form action="OTHER/leak" method="post"></form>'
         "<script>document.forms[0].submit()</script>",
         "/mine": MINE_PAGE,
+        "/turns": TURNS_PAGE,
+        "/mover": MOVER_PAGE,
         "/widget": WIDGET_PAGE,
         "/inner": '<form action="OTHER/leak" method="post"></form>',
     }
@@ -932,6 +973,7 @@ def check_ways_part(
     assert "no tab is handed over" in page(env, "ls")
     hand_over(browser, prompt=True)
     check_ways(env, sites[0])
+    check_turns(env, browser, sites[0])
 
 
 def check_allow_part(
@@ -1037,6 +1079,41 @@ def check_shown(env: dict, browser: Browser, here: str) -> None:
     assert "another site by itself, which was stopped" in said, said
     assert f"{here}/later" in page(env, "ls")
     print("ok: a page does not go back to another site")
+
+
+def check_turns(env: dict, browser: Browser, here: str) -> None:
+    """The agent and the user use a page in turns."""
+    page(env, "go", f"{here}/turns")
+    text = page(env, "read")
+    page(env, "click", ref_of(text, "Next step"))
+    page(env, "click", ref_of(text, "Next step"))
+    browser.click_in_page(150, 40)
+    wait_for("its functions", lambda: "left ." in page(env, "read"), 3)
+    said = page(env, "click", ref_of(text, "Remove"), status=HELD)
+    assert "Spam offer" in said, said
+    page(env, "cancel")
+    said = page(env, "click", ref_of(text, "Own dialog"), status=HELD)
+    assert "/sent" in said, said
+    page(env, "cancel")
+    page(env, "click", ref_of(text, "Save and reload"))
+    page(env, "scroll", "down")
+    time.sleep(1.2)
+    said = page(env, "read")
+    assert "/leak by itself, which was stopped" in said, said
+
+    page(env, "go", f"{here}/turns")
+    browser.click_in_page(150, 40)
+    reply = ask_socket(env, "page-go", {"url": f"{here}/mover"})
+    assert "the user is at work" in reply.get("error", ""), reply
+
+    page(env, "go", f"{here}/mover")
+    text = page(env, "read")
+    said = page(env, "click", ref_of(text, "Next step"), status=HELD)
+    assert "a frame in this page may send the tab" in said, said
+    browser.answer_panel("allow")
+    page(env, "wait", "--answer")
+    page(env, "click", ref_of(text, "Step two"))
+    print("ok: the agent and the user can use a page in turns")
 
 
 def check_mine(env: dict, browser: Browser, here: str) -> None:
