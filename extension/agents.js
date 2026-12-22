@@ -216,11 +216,20 @@ function webOriginOf(url) {
   return /^https?:$/.test(parsed?.protocol) ? parsed.origin : null;
 }
 
-// What a site is known by: the domain someone has registered, or the host
-// where there is none.
+// The domain that someone has registered, null where there is none: Firefox
+// throws for what is no host name, such as that of about:blank.
+function domainOf(host) {
+  try {
+    return browser.publicSuffix.getDomain(host);
+  } catch {
+    return null;
+  }
+}
+
+// What a site is known by: its domain, or the host where there is none.
 function siteOf(url) {
   const host = URL.parse(url)?.hostname ?? "";
-  return browser.publicSuffix?.getDomain(host) ?? host;
+  return domainOf(host) ?? host;
 }
 
 // Records an address that `tabctl open` or `goto` is about to load, since an
@@ -326,6 +335,17 @@ function noteWritten(text, { isTyped = true } = {}) {
 
 const withoutScheme = (url) => url.replace(/^https?:\/\/(www\.)?/, "");
 
+// Whether an address is a link's on a page that an agent has read, not one it
+// made up.
+const isOffered = (href) => offered.has(href) && !isWritten(href);
+
+// Notes an address that an agent goes to by naming it.
+function noteGiven(href) {
+  if (!isOffered(href)) {
+    noteWritten(withoutScheme(href));
+  }
+}
+
 // Whether a link's address is one that an agent has written: typed into a
 // page that makes a link of it, it would pass for the page's own.
 function isWritten(href) {
@@ -348,7 +368,7 @@ function isPlainHost(href) {
   const { hostname, port, username, password } = new URL(href);
   const host = hostname.replace(/^www\./, "");
   const isSure = browser.publicSuffix
-    ? browser.publicSuffix.getDomain(hostname) !== null
+    ? domainOf(hostname) !== null
     : /^[^.:]+\.[^.:]*[a-z][^.:]*$/i.test(host);
   return (
     isSure &&
@@ -367,7 +387,7 @@ async function judgeWay(tab, href, by) {
   const isBare = href === `${new URL(href).origin}/`;
   const isFree = {
     agent:
-      (isBare && isPlainHost(href)) || (offered.has(href) && !isWritten(href)),
+(isBare && isPlainHost(href)) || isOffered(href),
     link: !isWritten(href),
     form: false,
   }[by];
@@ -726,7 +746,7 @@ async function goTo({ tabId = null, url }) {
   }
   if (tabId === null) {
     await judgeWay(null, href, "agent");
-    noteWritten(withoutScheme(href));
+    noteGiven(href);
     const opened = await openInTab(href);
     noteActing(await browser.tabs.get(opened.tabId), `opened ${href}`);
     return opened;
@@ -745,7 +765,7 @@ async function goTo({ tabId = null, url }) {
     if (isUserAtWork) {
       throw new Error("the user is at work in this page: try again shortly");
     }
-    noteWritten(withoutScheme(href));
+    noteGiven(href);
     await noteVisit(href);
     entry.hasActed = true;
     requireOn();

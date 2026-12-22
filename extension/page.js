@@ -1504,6 +1504,34 @@ globalThis.tabctlPage ??= (() => {
     return { error: "no login form is on show in this page" };
   }
 
+  const SIGN_IN =
+    /^(sign|log) ?in\b|^(continue|next|submit|verify|confirm|entrar|iniciar sesión|connexion|se connecter|anmelden|einloggen|weiter|로그인|다음|확인)$/i;
+
+  function shownButtons(root) {
+    return [...root.querySelectorAll(BUTTONS)].filter(
+      (e) => e.checkVisibility() && !isDisabled(e),
+    );
+  }
+
+  // The button that sends fields which are in no form: the one that filling
+  // them in has enabled, else the nearest that is named like it. Null when it
+  // is not clear, and Enter has to do.
+  function looseButton(field, enabledBefore) {
+    const woken = shownButtons(field.getRootNode()).filter(
+      (e) => !enabledBefore.includes(e),
+    );
+    if (woken.length === 1) {
+      return woken[0];
+    }
+    for (let part = outwards(field); part; part = outwards(part)) {
+      const named = shownButtons(part).filter((e) => SIGN_IN.test(nameOf(e)));
+      if (named.length > 0) {
+        return named.length === 1 ? named[0] : null;
+      }
+    }
+    return null;
+  }
+
   // {wants, to}: which parts of a login the page takes now, and where its
   // form goes.
   function seekLogin() {
@@ -1528,12 +1556,14 @@ globalThis.tabctlPage ??= (() => {
       return found;
     }
     const { form } = found;
-    const button = form && defaultButton(form);
+    let button = form && defaultButton(form);
     if ((form && goalOf(form, button)) !== to) {
       return { error: "the page has just changed: try again" };
     }
     const secrets = [found.password, ...(found.codes ?? [])].filter(Boolean);
     secrets.forEach((field) => passwords.add(field));
+    const last = secrets.at(-1) ?? found.user;
+    const enabledBefore = form ? [] : shownButtons(last.getRootNode());
     const empty = () => secrets.forEach((field) => setText(field, ""));
     if (found.user) {
       setText(found.user, user);
@@ -1546,11 +1576,11 @@ globalThis.tabctlPage ??= (() => {
     );
     // Many pages enable their button only once the fields are filled in.
     await pause(LOOK_MS);
-    const last = secrets.at(-1) ?? found.user;
     if (!last.isConnected) {
       return { sent: true, changed: true };
     }
-    const missing = button && (missingIn(button) ?? null);
+    button ??= form ? null : looseButton(last, enabledBefore);
+    const missing = form && button && missingIn(button);
     if (missing || (button && isDisabled(button))) {
       empty();
       return missing ?? { error: `${describe(button)} stays disabled` };
