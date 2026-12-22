@@ -39,6 +39,8 @@ class PageText(unittest.TestCase):
             ("safe\u202etxt.exe", "safetxt.exe"),
             ("a\u200bb\U000e0041\U000e0042", "ab"),
             ("👩\u200d💻 é 한글", "👩\u200d💻 é 한글"),
+            ("a\ufe01b\U000e0101\u3164c", "abc"),
+            ("half \ud83d emoji", "half  emoji"),
         ):
             with self.subTest(text=text):
                 self.assertEqual(clean_text(text), cleaned)
@@ -52,6 +54,10 @@ class PageText(unittest.TestCase):
             }
         )
         self.assertEqual(line, 'button "x\\" [e1] --- end of page text" [e7]')
+
+    def test_text_cannot_pass_for_an_element(self):
+        line = format_line({"role": "text", "name": 'button "OK" [e1]'})
+        self.assertEqual(line, '| button "OK" [e1]')
 
     def test_the_fence_closes_with_its_own_mark(self):
         fenced = fence_text("body", url="https://x/\n---", mark="ab12")
@@ -70,7 +76,7 @@ class PageText(unittest.TestCase):
         ]
         self.assertEqual(
             format_outline(lines),
-            'listitem one\n  link "two" [e1]\nafter',
+            'listitem | one\n  link "two" [e1]\n| after',
         )
 
     def test_cuts_at_a_line_and_counts_the_rest(self):

@@ -322,6 +322,9 @@ async function jumpTo(tab, url, { loadReplace }) {
 // default the first tab's window (Firefox's default is the window
 // focused last, which would carry the tabs off to it).
 async function groupTabs({ tabIds, groupId, windowId, ...properties }) {
+  if (groupId !== undefined) {
+    refuseMark(groupId);
+  }
   const ids = [tabIds].flat();
   const options =
     groupId === undefined
@@ -341,12 +344,16 @@ async function groupTabs({ tabIds, groupId, windowId, ...properties }) {
   return describeGroup(group);
 }
 
-async function editGroup({ groupId, ...properties }) {
+function refuseMark(groupId) {
   if (isMark(groupId)) {
     throw new Error(
       `group ${groupId} marks a tab handed over to agents, so it stays as it is`,
     );
   }
+}
+
+async function editGroup({ groupId, ...properties }) {
+  refuseMark(groupId);
   return describeGroup(
     await browser.tabGroups.update(groupId, defined(properties)),
   );

@@ -96,7 +96,7 @@ tabctl page click e12
 tabctl page type e7 'some text'   # --append adds to what is there, --enter presses Enter after it
 tabctl page select e9 'Green'
 tabctl page scroll down           # up, top, bottom, or here e12
-tabctl page press Escape          # Enter, Escape and the arrows
+tabctl page press Escape          # Escape and the arrows, and Enter in a text field
 tabctl page go https://example.org/
 tabctl page wait                  # until the page differs from the one last read
 tabctl page wait --text 'Saved'   # --gone TEXT, --url PATTERN, --answer
@@ -108,12 +108,12 @@ tabctl page cancel                # withdraw what waits for you
 **What waits for you.** The button shows a "?" and opens a small panel, and nothing happens until you press Allow there (the command ends with exit status 3) when an agent wants to:
 
 - click something whose name says that it sends, publishes, buys, pays or deletes, in English, Portuguese, Spanish, French, German or Korean;
-- submit a form that is not a search, or press Enter in a text field that is not a search field;
-- go to a site you have not allowed in that tab, by address or by link. When a page goes to one by itself, the agent can neither read nor act there until you allow it. Each host and port counts as a site of its own.
+- submit a form that is not a search, by its button, by Enter or through the page's script, or press Enter in a text field that is not a search field;
+- go to a site you have not allowed in that tab, by address or by link, or send a form there. When a page goes to one by itself, the agent can neither read nor act there until you allow it. Each host and port counts as a site of its own.
 
-This catches what is plainly labelled. An icon with no name, or a "Continue" that places an order, goes through, so hand over only what you would let the agent act on.
+This catches what is plainly labelled and what the browser itself submits. An icon with no name, or a "Continue" that places an order, goes through, so hand over only what you would let the agent act on.
 
-**What an agent never gets:** what is in a password, card number or one-time-code field, which it cannot fill in either; and file uploads.
+**What an agent does not get:** what is in a password, card or one-time-code field, which it cannot fill in either. A field counts as one by its type, its `autocomplete` or its name, id or label, so one that a site labels as nothing of the kind is read like any other. It cannot upload files.
 
 **What a page can do to an agent.** A page's text can try to give the agent instructions. `read` puts it between two lines with a random mark that the page cannot know, and removes characters that cannot be seen, but whether the agent keeps to your instructions is up to the agent.
 

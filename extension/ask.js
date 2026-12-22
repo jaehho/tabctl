@@ -20,10 +20,13 @@ async function show() {
       // first and goes on once the permission is there. The request has to
       // start before anything is awaited, or Firefox refuses it.
       const told = tell({ what: "allow", id: question.id });
-      if (question.access) {
-        await browser.permissions.request(question.access);
-      }
+      const granted =
+        !question.access ||
+        (await browser.permissions.request(question.access));
       await told;
+      if (!granted) {
+        await tell({ what: "refuse", id: question.id });
+      }
       window.close();
     });
     part("refuse").addEventListener("click", async () => {

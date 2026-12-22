@@ -8,6 +8,7 @@ through clean_text and between the two lines of fence_text.
 
 import argparse
 import json
+import re
 import secrets
 import time
 import unicodedata
@@ -33,6 +34,12 @@ POLL_S = 0.5
 # Joiners shape words and emoji, so they stay when the rest of their
 # category, which nobody can see, goes.
 JOINERS = "\u200c\u200d"
+# Characters that show nothing though their category does not say so:
+# Unicode's Default_Ignorable_Code_Point, less its format characters.
+UNSEEN = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u3164\ufe00-\ufe0f"
+    "\uffa0\ufff0-\ufff8\U000e0000-\U000e0fff]"
+)
 # Without a name these say nothing beyond the text in them.
 WRAPPERS = ("listitem", "row", "img")
 # A click goes by reference, so a long address is cut.
@@ -136,7 +143,8 @@ def run_page(args: argparse.Namespace, ask: Ask) -> int:
             raise TabctlError(
                 "the tabctl extension in Firefox is older than `page`"
             ) from None
-        raise
+        # The extension's errors name elements, in the page's words.
+        raise TabctlError(clean_text(str(error))) from None
 
 
 # --- Page text ---
@@ -151,10 +159,10 @@ def clean_text(text: str) -> str:
     return "".join(
         " "
         if unicodedata.category(c) in ("Cc", "Zl", "Zp")
-        else c
-        if unicodedata.category(c) != "Cf" or c in JOINERS
         else ""
-        for c in text
+        if unicodedata.category(c) in ("Cf", "Cs") and c not in JOINERS
+        else c
+        for c in UNSEEN.sub("", text)
     )
 
 
@@ -172,10 +180,13 @@ def fence_text(body: str, *, url: str, mark: str) -> str:
 
 
 def format_line(line: dict) -> str:
-    """An element, as `role "name" [ref] value (states)`, or text."""
+    """An element, as `role "name" [ref] value (states)`, or `| text`.
+
+    The bar keeps text from passing for an element's line.
+    """
     name = clean_text(line.get("name") or "")
     if line["role"] == "text":
-        return name
+        return f"| {name}" if name else ""
     parts = [clean_text(line["role"])]
     if name:
         parts.append(json.dumps(name, ensure_ascii=False))
