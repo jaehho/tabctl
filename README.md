@@ -109,9 +109,11 @@ tabctl page cancel                # withdraw what waits for you
 
 - click something whose name says that it sends, publishes, buys, pays or deletes, in English, Portuguese, Spanish, French, German or Korean;
 - submit a form that is not a search, or press Enter in a text field that is not a search field;
-- go to a site you have not allowed in that tab, or send a form there, by an address, a link or whatever a click sets off in the page. When a page goes to one by itself, the agent can neither read nor act there until you allow it. Each host and port counts as a site of its own.
+- go to a site you have not allowed in that tab, or send a form there, by an address, a link or whatever a click sets off in the page. Each host and port counts as a site of its own.
 
-Forms and sites are not judged by how a page is written: Firefox itself announces every form that is sent, wherever it goes, and every address that the tab is about to load, and tabctl stops what you have not allowed. It keeps doing so after the agent's last action, until you click or press a key in the page or take the tab back. What is stopped then, and cannot be told for certain to come from the action (a form that a script sends a moment later), is not put to you as a question: the agent is told, and you can do it yourself.
+A server that redirects, and a page that sends the tab on as it loads, as single sign-on does, are not held back, also when an agent opened that page. If the tab ends up on a site you have not allowed, the agent can neither read nor act there until you allow it.
+
+Forms and sites are not judged by how a page is written: Firefox itself announces every form that is sent, wherever it goes, and every address that the tab is about to load, and tabctl stops what you have not allowed. It keeps doing so after the agent's last action, until you click or press a key in the page, answer a dialog of its or take the tab back. What is stopped then, and cannot be told for certain to come from the action (a form that a script sends a moment later), is not put to you as a question: the agent is told, the button shows a "!" and says what it was, and you can do it yourself. While you are clicking or typing in the page yourself, and for five seconds after, the agent waits.
 
 The names are only a net. A page's script can send what it likes without a form, so an icon with no name, or a "Continue" that places an order by script, goes through. Hand over only what you would let the agent act on. A site's own scripts can also send what is typed there wherever they like, as they always could, with or without an agent, so hand over tabs of sites you trust with it.
 

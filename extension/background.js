@@ -214,6 +214,7 @@ async function openTab(url, origin) {
   const tab = await browser.tabs.create({ url, windowId });
   rememberOpening(tab, url);
   await browser.windows.update(windowId, { focused: true });
+  noteShown(tab.id);
   return { tab: describeTab(tab), created: true };
 }
 

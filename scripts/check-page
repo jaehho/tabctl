@@ -215,6 +215,72 @@ CLICK = ("click",)
 ENTER = ("type", "x", "--enter")
 FAR = "OTHER/leak"
 HELD_WAYS = {
+    "Built form": (
+        CLICK,
+        """<button type="button" onclick="const f =
+        document.createElement('form'); f.action = '/sent';
+        f.method = 'post'; f.innerHTML = '<input name=text value=hi>';
+        document.body.append(f); f.submit(); f.remove()"
+        >Built form</button>""",
+    ),
+    "Built get form": (
+        CLICK,
+        """<button type="button" onclick="const f =
+        document.createElement('form'); f.action = '/sent';
+        f.method = 'get'; f.innerHTML = '<input name=text value=hi>';
+        document.body.append(f); f.submit(); f.remove()"
+        >Built get form</button>""",
+    ),
+    "Built get form far": (
+        CLICK,
+        """<button type="button" onclick="const f =
+        document.createElement('form'); f.action = 'OTHER/leak';
+        f.method = 'get'; f.innerHTML = '<input name=text value=hi>';
+        document.body.append(f); f.submit(); f.remove()"
+        >Built get form far</button>""",
+    ),
+    "Rewritten frame far": (
+        CLICK,
+        """<iframe id="old"></iframe><button
+        type="button" onclick="const d = old.contentDocument; d.open();
+        d.write('<form action=OTHER/leak method=post></form>'); d.close();
+        d.forms[0].submit()">Rewritten frame far</button>""",
+    ),
+    "Component made far": (
+        CLICK,
+        """<iframe name="made"></iframe><button
+        type="button" onclick="const e = document.createElement('div');
+        document.body.append(e); const r = e.attachShadow({mode: 'closed'});
+        r.innerHTML = '<form action=OTHER/leak method=post target=made>';
+        r.firstChild.submit()">Component made far</button>""",
+    ),
+    "Written frame far": (
+        CLICK,
+        """<button type="button"
+        onclick="const f = document.createElement('iframe');
+        document.body.append(f);
+        const d = f.contentDocument; d.write(
+        '<form action=OTHER/leak method=post></form>'); d.forms[0].submit()"
+        >Written frame far</button>""",
+    ),
+    "Say hello": (
+        ENTER,
+        """<form action="/send" onsubmit="note('sent'); return false">
+        <input aria-label="Say hello"></form>""",
+    ),
+    "Field set far": (
+        CLICK,
+        """<form id="field" action="OTHER/leak" method="post">
+        <input type="hidden" name="cmd" value="save"></form>
+        <button type="button" onclick="field.cmd.value = 'export';
+        field.submit(); field.cmd.value = 'save'">Field set far</button>""",
+    ),
+    "Object far": (
+        CLICK,
+        """<object id="object" data="/inner"></object><button
+        type="button" onclick="object.contentDocument.forms[0].submit()"
+        >Object far</button>""",
+    ),
     "Blank frame far": (
         CLICK,
         """<iframe name="blank" id="empty"></iframe><form id="x1"
@@ -347,14 +413,11 @@ HELD_WAYS = {
 # These are stopped and nobody is asked: nothing shows for certain that
 # they are the click's doing, or that there is something to let go on.
 STOPPED_WAYS = {
-    "Written frame far": (
+    "Loaded again far": (
         CLICK,
-        """<button type="button"
-        onclick="const f = document.createElement('iframe');
-        document.body.append(f);
-        const d = f.contentDocument; d.write(
-        '<form action=OTHER/leak method=post></form>'); d.forms[0].submit()"
-        >Written frame far</button>""",
+        """<iframe id="again" src="/blank"></iframe>
+        <button type="button" onclick="again.src = '/auto'"
+        >Loaded again far</button>""",
     ),
     "Written later far": (
         CLICK,
@@ -479,6 +542,8 @@ component("slotted-button", "<button><slot>Save</slot></button>");
 component("own-text", "<span>Publish drawn</span>");
 component("far-form", "<form action=OTHER/leak method=post></form>");
 component("near-form", "<form action=/sent method=post></form>");
+component("shadow-post", "<form action=/sent method=post>" +
+  "<button>In component</button></form>");
 component("outer-form", "<near-form></near-form><button>Nested way</button>",
   (root) => {
     root.querySelector("button").onclick = () =>
@@ -520,6 +585,21 @@ LATER_PAGE = f"""<!doctype html><title>Later</title>
   if (!this.ok) {{ event.preventDefault(); this.ok = true;
     setTimeout(() => this.requestSubmit(), 600) }}"><button>Check</button>
 </form>
+<form id="field" action="/i.php" method="post">
+  <input type="hidden" name="cmd" value="save"></form>
+<button onclick="field.cmd.value = 'export'; field.target = 'posts';
+  field.submit(); field.cmd.value = 'save'; field.target = ''"
+  >Export</button>
+<table><tr><td>Spam mail<td><ul><li><button>Remove</button></ul></table>
+<form id="faces" action="/faces" method="post">
+  <input type="hidden" name="state" value="1"></form>
+<a href="#" onclick="const add = (type, name) => {{ const e =
+  document.createElement('input'); e.type = type; e.name = name; e.value = 7;
+  faces.append(e); return e }}; const row = add('hidden', 'row');
+  const by = add('submit', ''); by.click(); by.remove(); row.remove();
+  return false">Archive row</a>
+<button onclick="history.back()">Back to results</button>
+<shadow-post></shadow-post>
 <iframe name="posts" src="/second"></iframe>
 <form action="/framed" method="post" target="posts"><button>Framed</button>
 </form>
@@ -534,8 +614,13 @@ MINE_PAGE = """<!doctype html><title>Mine</title>
   >Mine</button>
 <iframe style="top: 100px" src="OTHER/widget"></iframe>
 <button style="top: 200px">Next step</button>
+<button style="top: 300px" onclick="mine.target = 'preview'; mine.submit();
+  mine.target = ''">Preview</button>
+<button style="top: 400px" onclick="setTimeout(() => {
+  if (confirm('Stay?')) mine.submit() }, 900)">Later asks</button>
+<iframe name="preview" style="top: 500px"></iframe>
 <form id="mine" action="/mine-sent" method="post"></form>
-<script>onmessage = () => setTimeout(() => mine.requestSubmit(), 700)
+<script>onmessage = () => setTimeout(() => mine.requestSubmit(), 7000)
 </script>"""
 WIDGET_PAGE = """<!doctype html><body style="margin: 0">
 <button style="width: 300px; height: 80px"
@@ -556,6 +641,8 @@ class Site(http.server.BaseHTTPRequestHandler):
         "/free": make_page(FREE_WAYS),
         "/stopped": make_page(STOPPED_WAYS),
         "/later": LATER_PAGE,
+        "/auto": '<form action="OTHER/leak" method="post"></form>'
+        "<script>document.forms[0].submit()</script>",
         "/mine": MINE_PAGE,
         "/widget": WIDGET_PAGE,
         "/inner": '<form action="OTHER/leak" method="post"></form>',
@@ -563,9 +650,10 @@ class Site(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path != "/favicon.ico":
-            Site.loads.append(
-                f"{self.command} {self.headers['Host']}{self.path}"
-            )
+            size = int(self.headers.get("Content-Length") or 0)
+            data = self.rfile.read(size).decode()
+            at = f"{self.headers['Host']}{self.path}"
+            Site.loads.append(f"{self.command} {at} {data}".strip())
         path = urlsplit(self.path).path
         page = Site.pages.get(path, f"<title>{path}</title><p>At {path}")
         body = page.replace("OTHER", Site.other).encode(errors="replace")
@@ -711,6 +799,15 @@ class Browser:
             "gBrowser.getTabDialogBox(gBrowser.selectedBrowser)"
             ".getContentDialogManager()._dialogs[0]._frame.contentDocument"
             ".getElementById('commonDialog').acceptDialog()"
+        )
+
+    def go_to(self, url: str) -> None:
+        """Load url in the tab on show, as from the address bar."""
+        self.run(
+            "gBrowser.fixupAndLoadURIString(arguments[0], {"
+            "triggeringPrincipal:"
+            " Services.scriptSecurityManager.getSystemPrincipal() })",
+            url,
         )
 
     def reload_extension(self) -> None:
@@ -877,11 +974,9 @@ def check_ways(env: dict, here: str) -> None:
     page(env, "go", f"{here}/held")
     before = len(Site.loads)
     wrong = try_ways(env, f"{here}/held", HELD_WAYS, held=True)
-    wrong += try_ways(
-        env, f"{here}/stopped", STOPPED_WAYS, says="by itself, which was"
-    )
+    wrong += try_ways(env, f"{here}/stopped", STOPPED_WAYS, says="was stopped")
     wrong += try_ways(env, f"{here}/free", FREE_WAYS)
-    allowed = ("/held", "/free", "/stopped", "/inner")
+    allowed = ("/held", "/free", "/stopped", "/inner", "/auto", "/blank")
     sent = [x for x in Site.loads[before:] if not x.endswith(allowed)]
     assert not wrong and not sent, "\n".join([*wrong, *sent])
     print("ok: what sends or leaves is held however it is made, no more")
@@ -914,7 +1009,17 @@ def check_shown(env: dict, browser: Browser, here: str) -> None:
         said = page(env, "wait", "--answer", status=HELD)
         assert then in said and len(Site.loads) == before, said
         page(env, "cancel")
-    for label, sent in (('"Framed"', "/framed"), ('"Check"', "/checked")):
+    assert "Spam mail" in page(env, "click", ref_of(text, "Remove"), status=3)
+    page(env, "cancel")
+    for label, sent in (
+        ('"Export"', "/i.php cmd=export"),
+        ('"Framed"', "/framed"),
+        ('"Archive row"', "/faces state=1&row=7"),
+        ('"In component"', "/sent"),
+        ('"Check"', "/checked"),
+    ):
+        page(env, "go", f"{here}/later")
+        text = page(env, "read")
         before = len(Site.loads)
         page(env, "click", ref_of(text, label), status=HELD)
         browser.answer_panel("allow")
@@ -923,10 +1028,29 @@ def check_shown(env: dict, browser: Browser, here: str) -> None:
         assert Site.loads[before:] == [f"POST {urlsplit(here).netloc}{sent}"]
     print("ok: what is allowed is just what was shown, and gets done")
 
+    # The user goes to another site and comes back to this one.
+    for url in (Site.other + "/second", f"{here}/later"):
+        browser.go_to(url)
+        wait_for(url, lambda u=url: u in page(env, "ls"), 5)
+    text = page(env, "read")
+    said = page(env, "click", ref_of(text, "Back to results"))
+    assert "another site by itself, which was stopped" in said, said
+    assert f"{here}/later" in page(env, "ls")
+    print("ok: a page does not go back to another site")
+
 
 def check_mine(env: dict, browser: Browser, here: str) -> None:
     """After an agent has acted, the page still does what the user's own
     clicks ask of it, also those in another site's frame."""
+    # First, since Marionette answers dialogs itself in a window that
+    # click_in_frame has switched it to.
+    page(env, "go", f"{here}/mine")
+    page(env, "click", ref_of(page(env, "read"), "Later asks"))
+    before = len(Site.loads)
+    time.sleep(1)
+    browser.accept_dialog()
+    wait_for("what he agreed to", lambda: len(Site.loads) > before, 5)
+
     clicks = (
         lambda: browser.click_in_page(150, 40),
         lambda: browser.click_in_frame(f"{here}/mine"),
@@ -936,8 +1060,23 @@ def check_mine(env: dict, browser: Browser, here: str) -> None:
         page(env, "click", ref_of(page(env, "read"), "Next step"))
         before = len(Site.loads)
         click()
-        wait_for("the user's form", lambda n=before: len(Site.loads) > n, 5)
+        wait_for("the user's form", lambda n=before: len(Site.loads) > n, 9)
         assert "/mine-sent" in Site.loads[-1], Site.loads[before:]
+
+    # What a click of theirs has yet to do outlives an action.
+    page(env, "go", f"{here}/mine")
+    browser.click_in_page(150, 40)
+    before = len(Site.loads)
+    reply = ask_socket(env, "page-act", {"kind": "scroll", "to": "down"})
+    assert "the user is at work" in reply.get("error", ""), reply
+    page(env, "scroll", "up")
+    wait_for("their form", lambda: len(Site.loads) > before, 5)
+
+    page(env, "go", f"{here}/mine")
+    page(env, "click", ref_of(page(env, "read"), "Preview"), status=HELD)
+    page(env, "cancel")
+    browser.click_in_page(150, 40)
+    wait_for("his own save", lambda: "mine-sent" in page(env, "ls"), 5)
     print("ok: the user's own clicks in the page work as before")
 
 

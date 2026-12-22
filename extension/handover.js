@@ -27,6 +27,7 @@ const ALLOW_MS = 60000;
 //   question: what waits for the user's answer, or null; allowedAt is when
 //     they pressed Allow on it, and untold is set while the command line
 //     has not heard yet that an earlier Allow has led to it,
+//   acting: whether an action is running,
 //   note: what the page tried by itself after the last action, and that it
 //     was stopped, or null,
 //   answer: {id, allowed, result} for the question answered last, or null;
@@ -111,6 +112,7 @@ async function handOver(tab) {
     nextRef: 1,
     seen: null,
     question: null,
+    acting: false,
     note: null,
     answer: null,
   };
@@ -358,12 +360,14 @@ async function lookAgain(tabId, url) {
 function showState(tabId) {
   const entry = handed.get(tabId);
   const question = entry?.question;
-  const text = question ? "?" : entry ? "on" : null;
+  const text = question ? "?" : entry?.note ? "!" : entry ? "on" : null;
   const title = question
     ? "An agent asks something about this tab"
-    : entry
-      ? "Handed over to agents: click to take this tab back"
-      : null;
+    : entry?.note
+      ? `After an agent's action ${entry.note}. Click to take this tab back`
+      : entry
+        ? "Handed over to agents: click to take this tab back"
+        : null;
   const popup = question ? `ask.html?tab=${tabId}` : null;
   for (const set of [
     browser.action.setBadgeText({ tabId, text }),
@@ -395,6 +399,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
     const entry = handed.get(sender.tab.id);
     if (entry) {
       entry.note = message.note;
+      showState(sender.tab.id);
     }
     return undefined;
   }
@@ -481,6 +486,7 @@ async function settle(tabId) {
     return;
   }
   entry.question = null;
+  entry.acting = true;
   entry.answer = { id: question.id, allowed: true, running: true };
   let result = null;
   if (question.origin) {
@@ -506,6 +512,8 @@ async function settle(tabId) {
     }
   } catch (error) {
     result = { error: error.message };
+  } finally {
+    entry.acting = false;
   }
   entry.answer = { id: question.id, allowed: true, result };
   showState(tabId);
@@ -700,14 +708,28 @@ async function actOnPage({ tabId: asked, ...request }) {
         "(`tabctl page cancel` withdraws the question)",
     );
   }
+  // Until this one is over and its question asked, so that no other can
+  // come between the two.
+  if (entry.acting) {
+    throw new Error("another action is still running in this tab");
+  }
+  entry.acting = true;
+  const noted = entry.note;
   entry.note = null;
-  const result = await actInPage(tabId, entry, request);
-  return (
-    (await askFurther(tabId, entry, request, result)) ?? {
-      ...result,
-      ...(await stateOf(tabId, entry)),
+  try {
+    const result = await actInPage(tabId, entry, request);
+    if (entry.note !== noted) {
+      showState(tabId);
     }
-  );
+    return (
+      (await askFurther(tabId, entry, request, result)) ?? {
+        ...result,
+        ...(await stateOf(tabId, entry)),
+      }
+    );
+  } finally {
+    entry.acting = false;
+  }
 }
 
 // Asks the user when an action's result says that it needs them; null when
@@ -726,8 +748,8 @@ async function askFurther(tabId, entry, request, result) {
     why: result.why,
     page: pageOf(url),
     approves: result.held,
-    request: result.resumes
-      ? { kind: "resume" }
+    request: result.submit
+      ? { kind: "resume", submit: result.submit }
       : { ...request, ref: result.ref ?? request.ref },
   });
 }

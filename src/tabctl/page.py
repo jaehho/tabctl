@@ -30,6 +30,7 @@ SCROLLS = ("up", "down", "top", "bottom", "here")
 # Claude Code cuts a command's output at 30,000 characters.
 READ_LIMIT = 20_000
 WAIT_S = 15.0
+USER_WAIT_S = 12
 POLL_S = 0.5
 # Joiners shape words and emoji, so they stay when the rest of their
 # category, which nobody can see, goes.
@@ -340,9 +341,23 @@ def read_page(args: argparse.Namespace, ask: Ask) -> int:
     return report(args, page, fenced)
 
 
+def act(ask: Ask, request: dict) -> dict:
+    """Have the page's action done, once the user is not at work in the
+    page, which Firefox counts for 5 s from their last click or key."""
+    end = time.monotonic() + USER_WAIT_S
+    while True:
+        try:
+            return ask("page-act", request)
+        except TabctlError as error:
+            at_work = "the user is at work" in str(error)
+            if not at_work or time.monotonic() >= end:
+                raise
+        time.sleep(POLL_S)
+
+
 def act_on_page(args: argparse.Namespace, ask: Ask, **request) -> int:
     request = {"tabId": args.tab, "kind": args.action, **request}
-    result = ask("page-act", request)
+    result = act(ask, request)
     return report(
         args, result, describe_act(result) if "done" in result else ""
     )
@@ -352,9 +367,9 @@ def type_text(args: argparse.Namespace, ask: Ask) -> int:
     typed = {"ref": args.ref, "text": args.text, "append": args.append}
     if not args.enter:
         return act_on_page(args, ask, **typed)
-    ask("page-act", {"tabId": args.tab, "kind": "type", **typed})
-    result = ask(
-        "page-act",
+    act(ask, {"tabId": args.tab, "kind": "type", **typed})
+    result = act(
+        ask,
         {"tabId": args.tab, "kind": "press", "key": "Enter", "ref": args.ref},
     )
     return report(
