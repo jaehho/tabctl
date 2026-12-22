@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import time
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -20,6 +21,7 @@ from tabctl.model import (
     parse_group,
     parse_listing,
 )
+from tabctl.page import add_page_parser, run_page
 from tabctl.rules import (
     default_rules_path,
     describe_step,
@@ -130,6 +132,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_dry_run(apply)
     add_json(apply)
 
+    add_page_parser(sub)
+
     # Firefox runs the host with the manifest's path and the
     # extension's id as arguments; neither is needed.
     host = sub.add_parser("native-host", help=argparse.SUPPRESS)
@@ -204,7 +208,10 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
     try:
-        return run_command(args, find_socket(os.environ, args.instance))
+        socket_path = find_socket(os.environ, args.instance)
+        if args.command == "page":
+            return run_page(args, partial(send_request, socket_path))
+        return run_command(args, socket_path)
     except TabctlError as error:
         print(f"tabctl: {error}", file=sys.stderr)
         return 1

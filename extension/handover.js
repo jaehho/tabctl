@@ -1,0 +1,583 @@
+// The tabs handed over to agents, and everything `tabctl page` may do in
+// them. Only a click on the toolbar button (or its shortcut) puts a tab
+// in `handed`: no message from the command line does, and none may, since
+// the agent is the one who sends them.
+"use strict";
+
+// The group that marks a handed-over tab. The title is one a person would
+// not give a group of their own, because every group with it that holds no
+// handed-over tab is dissolved (see putOutStrays).
+const MARK = { title: "🤖 agent", color: "red" };
+
+// Below the host's REPLY_TIMEOUT_S (4 s, src/tabctl/host.py), so a page
+// that does not answer is reported as such.
+const PAGE_TIMEOUT_MS = 3000;
+
+// By tab id: {
+//   origins: Set of the origins allowed in this tab,
+//   markId: its mark group's id, undefined until the group is made,
+//   home: {groupId, pinned}, where take-back returns the tab to,
+//   nextRef: the number of the next element reference; it only grows, so
+//     a reference from an earlier page never names an element of a later one,
+//   seen: the fingerprint of the page as last read,
+//   question: what waits for the user's answer, or null,
+//   answer: {id, allowed, result} for the question answered last, or null }
+const handed = new Map();
+let lastQuestionId = 0;
+
+// --- Handing over and taking back ---
+
+browser.action.onClicked.addListener((tab) => {
+  if (handed.has(tab.id)) {
+    takeBack(tab.id);
+  } else {
+    handOver(tab);
+  }
+});
+
+async function handOver(tab) {
+  const origin = siteOf(tab.url);
+  if (origin === null) {
+    browser.action.setBadgeText({ tabId: tab.id, text: "no" });
+    browser.action.setTitle({
+      tabId: tab.id,
+      title: "tabctl can only hand over http and https pages",
+    });
+    return;
+  }
+  // Firefox takes the request only while it handles the click, so nothing
+  // may be awaited before it.
+  if (!(await browser.permissions.request(accessTo(origin)))) {
+    return;
+  }
+  // The tab may have been handed over or changed while Firefox asked.
+  const now = await browser.tabs.get(tab.id);
+  if (handed.has(tab.id)) {
+    return;
+  }
+  const entry = {
+    origins: new Set([origin]),
+    markId: undefined,
+    home: { groupId: now.groupId ?? -1, pinned: now.pinned },
+    nextRef: 1,
+    seen: null,
+    question: null,
+    answer: null,
+  };
+  handed.set(tab.id, entry);
+  try {
+    if (now.pinned) {
+      await browser.tabs.update(tab.id, { pinned: false });
+    }
+    entry.markId = await browser.tabs.group({
+      tabIds: [tab.id],
+      createProperties: { windowId: now.windowId },
+    });
+    await browser.tabGroups.update(entry.markId, MARK);
+  } catch (error) {
+    // Without its mark a tab must not stay handed over.
+    console.warn("tabctl: cannot mark the tab:", error.message);
+    await takeBack(tab.id);
+    return;
+  }
+  lookAgain(tab.id, now.url);
+}
+
+// restore is false when the tab left its mark's group: whoever moved it
+// has already put it where it belongs.
+async function takeBack(tabId, { restore = true } = {}) {
+  const entry = handed.get(tabId);
+  if (!entry) {
+    return;
+  }
+  handed.delete(tabId);
+  showState(tabId);
+  if (!restore) {
+    return;
+  }
+  const { groupId, pinned } = entry.home;
+  try {
+    if (groupId !== -1) {
+      await browser.tabs.group({ tabIds: [tabId], groupId });
+      return;
+    }
+  } catch {
+    // Its old group is gone; ungrouping is all that is left to do.
+  }
+  try {
+    await browser.tabs.ungroup([tabId]);
+    if (pinned) {
+      await browser.tabs.update(tabId, { pinned: true });
+    }
+  } catch (error) {
+    console.warn("tabctl: cannot unmark the tab:", error.message);
+  }
+}
+
+browser.tabs.onRemoved.addListener((tabId) => handed.delete(tabId));
+
+browser.tabs.onUpdated.addListener(
+  (tabId, change, tab) => {
+    const entry = handed.get(tabId);
+    if (change.groupId !== undefined) {
+      if (entry?.markId !== undefined && change.groupId !== entry.markId) {
+        takeBack(tabId, { restore: false });
+        return;
+      }
+      putOutStrays();
+    }
+    if (entry && (change.url !== undefined || change.status !== undefined)) {
+      lookAgain(tabId, tab.url);
+    }
+  },
+  { properties: ["groupId", "status", "url"] },
+);
+browser.tabs.onCreated.addListener(() => putOutStrays());
+browser.tabGroups.onCreated.addListener(() => putOutStrays());
+browser.tabGroups.onUpdated.addListener(() => putOutStrays());
+
+// Takes every tab that is not handed over out of the groups that say it
+// is: a tab opened from a handed-over one joins its group, a restarted
+// Firefox restores the groups but not the hand-overs, and `tabctl group`
+// can move a tab into one or make one by that title.
+async function putOutStrays() {
+  const owners = new Map(
+    [...handed].map(([tabId, entry]) => [entry.markId, tabId]),
+  );
+  const [groups, tabs] = await Promise.all([
+    browser.tabGroups.query({}),
+    browser.tabs.query({}),
+  ]);
+  const marks = new Set(
+    groups
+      .filter((g) => owners.has(g.id) || g.title === MARK.title)
+      .map((g) => g.id),
+  );
+  const strays = tabs
+    .filter((t) => marks.has(t.groupId) && !isMarkedOwner(t))
+    .map((t) => t.id);
+  if (strays.length > 0) {
+    await browser.tabs.ungroup(strays).catch(() => {});
+  }
+}
+
+// Read from `handed` at the time of the call, not from before a query: a
+// hand-over may have finished in between.
+function isMarkedOwner(tab) {
+  return handed.get(tab.id)?.markId === tab.groupId;
+}
+
+function isMark(groupId) {
+  return [...handed.values()].some((entry) => entry.markId === groupId);
+}
+
+// --- Sites and questions ---
+
+// The origin of an http or https address, else null.
+function siteOf(url) {
+  try {
+    const { origin, protocol } = new URL(url);
+    return protocol === "http:" || protocol === "https:" ? origin : null;
+  } catch {
+    return null;
+  }
+}
+
+// What Firefox is asked for to let an agent into origin. Its site
+// permissions know no ports; `origins` of each hand-over does.
+function accessTo(origin) {
+  const { protocol, hostname } = new URL(origin);
+  return {
+    origins: [`${protocol}//${hostname}/*`],
+    data_collection: ["websiteContent"],
+  };
+}
+
+async function mayEnter(entry, origin) {
+  return (
+    origin !== null &&
+    entry.origins.has(origin) &&
+    (await browser.permissions.contains(accessTo(origin)))
+  );
+}
+
+// Settles which question the tab's address raises: a site the user has
+// not allowed in this tab raises one, and a new page ends one about an
+// element of the page before.
+async function lookAgain(tabId, url) {
+  const entry = handed.get(tabId);
+  if (!entry) {
+    return;
+  }
+  const origin = siteOf(url);
+  if (await mayEnter(entry, origin)) {
+    const { question } = entry;
+    const outdated =
+      question?.kind === "arrived" ||
+      (question?.kind === "act" && question.page !== pageOf(url));
+    if (outdated) {
+      entry.question = null;
+    }
+  } else if (origin === null) {
+    entry.question = null;
+  } else if (entry.question?.origin !== origin) {
+    entry.answer = null;
+    entry.question = {
+      id: ++lastQuestionId,
+      kind: "arrived",
+      origin,
+      text: `work on ${origin}, where this tab has gone`,
+    };
+  }
+  showState(tabId);
+}
+
+// Firefox drops a tab's badge, title and popup when it loads another page,
+// so this runs again after each load.
+function showState(tabId) {
+  const entry = handed.get(tabId);
+  const question = entry?.question;
+  const text = question ? "?" : entry ? "on" : null;
+  const title = question
+    ? "An agent asks something about this tab"
+    : entry
+      ? "Handed over to agents: click to take this tab back"
+      : null;
+  const popup = question ? `ask.html?tab=${tabId}` : null;
+  for (const set of [
+    browser.action.setBadgeText({ tabId, text }),
+    browser.action.setBadgeBackgroundColor({
+      tabId,
+      color: question ? "#e66000" : "#c50042",
+    }),
+    browser.action.setTitle({ tabId, title }),
+    browser.action.setPopup({ tabId, popup }),
+  ]) {
+    // The tab may be gone.
+    set?.catch(() => {});
+  }
+}
+
+// Leaves a question for the user and says so to the command line.
+function hold(tabId, entry, question) {
+  entry.question = { id: ++lastQuestionId, ...question };
+  entry.answer = null;
+  showState(tabId);
+  return { held: { id: entry.question.id, text: question.text } };
+}
+
+// The panel (ask.js) asks for the question and brings the answer. Pages
+// cannot send messages here, but the extension's own script in a page can,
+// and only the panel speaks for the user.
+browser.runtime.onMessage.addListener((message, sender) => {
+  const panel = browser.runtime.getURL("ask.html");
+  if (sender.tab || !sender.url?.startsWith(panel)) {
+    return undefined;
+  }
+  const entry = handed.get(message.tabId);
+  if (message.what === "take-back") {
+    return takeBack(message.tabId);
+  }
+  const question = entry?.question ?? null;
+  if (message.what === "question") {
+    return Promise.resolve(
+      question && {
+        id: question.id,
+        text: question.text,
+        why: question.why ?? null,
+        access: question.origin ? accessTo(question.origin) : null,
+      },
+    );
+  }
+  // An answer counts only for the question the panel showed.
+  if (question?.id !== message.id) {
+    return Promise.resolve(false);
+  }
+  if (message.what === "refuse") {
+    entry.answer = { id: question.id, allowed: false };
+    entry.question = null;
+    showState(message.tabId);
+    return Promise.resolve(true);
+  }
+  if (message.what === "allow") {
+    question.allowed = true;
+    return settle(message.tabId).then(() => true);
+  }
+  return undefined;
+});
+
+// Firefox's own prompt may close the panel, so the answer to a question
+// about a site is finished here once Firefox has given the permission.
+browser.permissions.onAdded.addListener(() => {
+  for (const tabId of handed.keys()) {
+    settle(tabId);
+  }
+});
+browser.permissions.onRemoved.addListener(async () => {
+  for (const tabId of handed.keys()) {
+    const tab = await browser.tabs.get(tabId).catch(() => null);
+    if (tab) {
+      lookAgain(tabId, tab.url);
+    }
+  }
+});
+
+// Does what the user has allowed, if Firefox's permission is there too.
+async function settle(tabId) {
+  const entry = handed.get(tabId);
+  const question = entry?.question;
+  if (!question?.allowed) {
+    return;
+  }
+  if (
+    question.origin &&
+    !(await browser.permissions.contains(accessTo(question.origin)))
+  ) {
+    return;
+  }
+  if (entry.question !== question) {
+    return;
+  }
+  entry.question = null;
+  let result = null;
+  if (question.origin) {
+    entry.origins.add(question.origin);
+  }
+  try {
+    if (question.kind === "go") {
+      await browser.tabs.update(tabId, { url: question.url });
+    } else if (question.kind === "act") {
+      const request = { ...question.request, approved: question.approves };
+      result = await actInPage(tabId, entry, request);
+      if (result.held || result.leavesTo) {
+        throw new Error("the page changed what the user allowed: read it again");
+      }
+    }
+  } catch (error) {
+    result = { error: error.message };
+  }
+  entry.answer = { id: question.id, allowed: true, result };
+  showState(tabId);
+}
+
+// --- What `tabctl page` asks for ---
+
+// The tab and its entry: the one named, or the only one handed over.
+function handedTab(tabId) {
+  if (handed.size === 0) {
+    throw new Error(
+      "no tab is handed over: the user does that with tabctl's button in " +
+        "Firefox's toolbar",
+    );
+  }
+  if (tabId == null) {
+    if (handed.size > 1) {
+      const ids = [...handed.keys()].join(", ");
+      throw new Error(`several tabs are handed over (${ids}): give --tab ID`);
+    }
+    [tabId] = handed.keys();
+  }
+  const entry = handed.get(tabId);
+  if (!entry) {
+    throw new Error(
+      `tab ${tabId} is not handed over: the user does that with tabctl's ` +
+        "button in Firefox's toolbar",
+    );
+  }
+  return [tabId, entry];
+}
+
+async function stateOf(tabId, entry) {
+  const tab = await browser.tabs.get(tabId);
+  const { question, answer } = entry;
+  return {
+    tabId,
+    url: tab.url,
+    title: tab.title ?? "",
+    loading: tab.status === "loading",
+    access: await mayEnter(entry, siteOf(tab.url)),
+    question: question && { id: question.id, text: question.text },
+    answer,
+  };
+}
+
+// Runs one of page.js's functions in the tab's top document and returns
+// its result; null when the page was unloaded before it had one.
+async function callPage(tabId, entry, name, args) {
+  const tab = await browser.tabs.get(tabId);
+  const origin = siteOf(tab.url);
+  if (!(await mayEnter(entry, origin))) {
+    await lookAgain(tabId, tab.url);
+    throw new Error(
+      origin === null
+        ? `the tab shows ${tab.url}, which tabctl cannot enter`
+        : `the user has not allowed ${origin} in this tab: tabctl's button ` +
+            "in Firefox's toolbar asks them",
+    );
+  }
+  const target = { tabId };
+  const run = async () => {
+    await browser.scripting.executeScript({
+      target,
+      files: ["page.js"],
+      injectImmediately: true,
+    });
+    const [{ result, error }] = await browser.scripting.executeScript({
+      target,
+      injectImmediately: true,
+      args: [origin, name, { ...args, nextRef: entry.nextRef }],
+      // The tab may have gone to another site since the check above, one
+      // Firefox lets the extension into for the sake of another tab.
+      func: (allowed, call, given) =>
+        location.origin === allowed ? tabctlPage[call](given) : null,
+    });
+    if (error) {
+      throw new Error(error.message ?? String(error));
+    }
+    return result ?? null;
+  };
+  const result = await withTimeout(run());
+  if (result?.error) {
+    throw new Error(result.error);
+  }
+  if (result?.nextRef) {
+    entry.nextRef = Math.max(entry.nextRef, result.nextRef);
+  }
+  return result;
+}
+
+function withTimeout(promise) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(
+      () =>
+        reject(
+          new Error(
+            "the page did not answer: it may be busy, or show a dialog that " +
+              "only the user can answer",
+          ),
+        ),
+      PAGE_TIMEOUT_MS,
+    );
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+async function readPage({ tabId: asked, controls = false }) {
+  const [tabId, entry] = handedTab(asked);
+  const page = await callPage(tabId, entry, "read", { controls });
+  if (page === null) {
+    throw new Error("the page changed while it was read: read it again");
+  }
+  if (!controls) {
+    entry.seen = page.fingerprint;
+  }
+  const { lines } = page;
+  return { ...(await stateOf(tabId, entry)), lines };
+}
+
+// Whether the page differs from the one last read, and whether it holds
+// `text`: what `tabctl page wait` asks for again and again.
+async function checkPage({ tabId: asked, text = null }) {
+  const [tabId, entry] = handedTab(asked);
+  const state = await stateOf(tabId, entry);
+  if (!state.access) {
+    return state;
+  }
+  // A page that is just being replaced fails; the next call finds the new
+  // one.
+  let page = null;
+  let problem = null;
+  try {
+    page = await callPage(tabId, entry, "check", { text });
+  } catch (error) {
+    problem = error.message;
+  }
+  return {
+    ...state,
+    problem,
+    fingerprint: page?.fingerprint ?? null,
+    changed: page !== null && page.fingerprint !== entry.seen,
+    found: page?.found ?? false,
+  };
+}
+
+async function actOnPage({ tabId: asked, ...request }) {
+  const [tabId, entry] = handedTab(asked);
+  if (entry.question?.kind === "act" || entry.question?.kind === "go") {
+    throw new Error(
+      `the tab waits for the user to answer: ${entry.question.text} ` +
+        "(`tabctl page cancel` withdraws the question)",
+    );
+  }
+  const result = await actInPage(tabId, entry, request);
+  if (result.leavesTo) {
+    return askToGo(tabId, entry, result.leavesTo);
+  }
+  if (result.held) {
+    const { url } = await browser.tabs.get(tabId);
+    return hold(tabId, entry, {
+      kind: "act",
+      text: `${result.held} on ${siteOf(url)}`,
+      why: result.why,
+      page: pageOf(url),
+      approves: result.held,
+      request,
+    });
+  }
+  return { ...result, ...(await stateOf(tabId, entry)) };
+}
+
+async function actInPage(tabId, entry, request) {
+  const allowed = [...entry.origins];
+  const result = await callPage(tabId, entry, "act", { ...request, allowed });
+  // Only a page that was unloaded gives no result, so the act was done.
+  return result ?? { done: request.kind, changed: true };
+}
+
+function askToGo(tabId, entry, url) {
+  const origin = siteOf(url);
+  return hold(tabId, entry, {
+    kind: "go",
+    origin,
+    url,
+    text: `go to ${origin}`,
+    why: url,
+  });
+}
+
+async function goTo({ tabId: asked, url }) {
+  const [tabId, entry] = handedTab(asked);
+  const origin = siteOf(url);
+  if (origin === null) {
+    throw new Error(`not an http or https address: ${url}`);
+  }
+  if (!(await mayEnter(entry, origin))) {
+    return askToGo(tabId, entry, new URL(url).href);
+  }
+  if (entry.question?.kind !== "arrived") {
+    entry.question = null;
+  }
+  await browser.tabs.update(tabId, { url });
+  return stateOf(tabId, entry);
+}
+
+async function cancelQuestion({ tabId: asked }) {
+  const [tabId, entry] = handedTab(asked);
+  entry.question = null;
+  const { url } = await browser.tabs.get(tabId);
+  await lookAgain(tabId, url);
+  return stateOf(tabId, entry);
+}
+
+const PAGE_HANDLERS = {
+  "page-list": () =>
+    Promise.all([...handed].map(([tabId, entry]) => stateOf(tabId, entry))),
+  "page-read": readPage,
+  "page-check": checkPage,
+  "page-act": actOnPage,
+  "page-go": goTo,
+  "page-cancel": cancelQuestion,
+};
+
+putOutStrays();

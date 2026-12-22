@@ -1,0 +1,27 @@
+:root {
+  color-scheme: light dark;
+  font: menu;
+}
+body {
+  margin: 1em;
+  width: 24em;
+}
+p {
+  margin: 0 0 0.6em;
+  overflow-wrap: anywhere;
+}
+#text {
+  font-weight: bold;
+}
+#why {
+  opacity: 0.8;
+}
+menu {
+  display: flex;
+  gap: 0.5em;
+  margin: 1em 0 0;
+  padding: 0;
+}
+#take-back {
+  margin-inline-start: auto;
+}

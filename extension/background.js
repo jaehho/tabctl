@@ -112,8 +112,8 @@ const HANDLERS = {
   group: groupTabs,
   ungroup: ({ tabIds }) => browser.tabs.ungroup(tabIds).then(() => null),
   close: ({ tabIds }) => browser.tabs.remove(tabIds).then(() => null),
-  "edit-group": ({ groupId, ...properties }) =>
-    browser.tabGroups.update(groupId, defined(properties)).then(describeGroup),
+  "edit-group": editGroup,
+  ...PAGE_HANDLERS, // handover.js
 };
 
 // How long a oneAtATime call may hold up the next one: under the host's
@@ -339,6 +339,17 @@ async function groupTabs({ tabIds, groupId, windowId, ...properties }) {
       ? await browser.tabGroups.update(id, looks)
       : await browser.tabGroups.get(id);
   return describeGroup(group);
+}
+
+async function editGroup({ groupId, ...properties }) {
+  if (isMark(groupId)) {
+    throw new Error(
+      `group ${groupId} marks a tab handed over to agents, so it stays as it is`,
+    );
+  }
+  return describeGroup(
+    await browser.tabGroups.update(groupId, defined(properties)),
+  );
 }
 
 function describeTab(t) {
