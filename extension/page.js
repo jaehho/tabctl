@@ -817,10 +817,12 @@ globalThis.tabctlPage ??= (() => {
   // How a name has to say it, by what bears the name.
   const PLACES =
     /(history|details?|status|list|page|settings|overview|orders|guide|faq|info|policy)$/i;
+  // Nothing of the user's goes with a filter.
+  const UNSORTS = /^(activate to )?remove (?=(sort|filter)(s|ing)?\b)/i;
   // Parts of a name in which such a word is a noun: "Sort by order date",
   // "Order #1042".
   const NOUNS = new RegExp(
-    "^remove (?=(sort|filter)(s|ing)?\\b)|\\bcheck[- ]?in\\b.*\\bcheck[- ]?out\\b|(ascending|descending|sort) order\\b|" +
+    "^(sort|filter|group) by \\p{L}+$|\\bcheck[- ]?in\\b.*\\bcheck[- ]?out\\b|(ascending|descending|sort) order\\b|" +
       "\\b(order|purchase|publish|post|share)s? (date|history|number|id|" +
       "total|type|count|price)\\b|\\border (status|details?|overview|list)\\b|" +
       "^(order|post) #\\d+$",
@@ -830,7 +832,7 @@ globalThis.tabctlPage ??= (() => {
   const THINGS =
     "(it|(your |my |the |an? )?(order|message|payment|reply|e?mail|purchase|" +
     "booking|reservation|request|comment|review|bid|item|money|invoice|" +
-    "invitation|application|appointment|pull request|changes))";
+    "invitation|application|appointment|changes))";
   const SURELY = "((yes|permanently|(agree|accept) (and|&)),? )*";
   const SAYS = {
     // A button: anywhere in its name.
@@ -984,7 +986,7 @@ globalThis.tabctlPage ??= (() => {
       text,
       apart,
       ...labels,
-    ];
+    ].map((name) => (name ?? "").replace(UNSORTS, ""));
     // A cart's "×" is labelled "Remove Beanie with Logo from cart". A title
     // like that is what the link shows.
     const deletes = new RegExp(`^(${DELETES})(?![\\p{L}\\p{N}])`, "iu");
@@ -1073,6 +1075,13 @@ globalThis.tabctlPage ??= (() => {
     if (asks && !isPost && (isGet || !isLead)) {
       return fields.length > 0 && !SAYS.deletes(says);
     }
+    // Forums and catalogues post their searches, with lists and more beside.
+    const isPlainly = submitter
+      ? ONLY_SEARCHES.test(says) && !isLead
+      : !button && fields.length === 1 && looksUp(fields[0]);
+    if (isPost && isPlainly && typed.length > 0) {
+      return true;
+    }
     // A script that posts a form names no button. In ASP.NET one form is
     // around the whole page, with a search in its header.
     if (isPost && !submitter) {
@@ -1080,7 +1089,10 @@ globalThis.tabctlPage ??= (() => {
     }
     // "Add member" beside a field to look one up does more than search. A
     // form marked as a search has a button in any language.
-    const isKnown = asks || GOES.test(says) || (marked && !isPost);
+    const isKnown =
+      asks ||
+      GOES.test(says) ||
+      (isGet && /^update$/i.test(says)) || (marked && !isPost);
     const acts = asks ? SAYS.deletes(says) : SAYS.button(says);
     if (/\p{L}/u.test(says) && (!isKnown || acts) && !isVague) {
       return false;
@@ -1123,6 +1135,8 @@ globalThis.tabctlPage ??= (() => {
     );
   // "Save search" and "Add keyword" make something.
   const MAKES = /^(save|create|add|new|edit)\b/i;
+  const ONLY_SEARCHES =
+    /^(search|find|buscar|pesquisar|procurar|rechercher|suchen?|zoeken|cerca|검색|찾기|検索|搜索)[^\p{L}]*$/iu;
   const isContact = (field) =>
     ["email", "tel"].includes(field.type) ||
     [field.name, field.id, nameOf(field)].some((name) =>
@@ -1277,19 +1291,25 @@ globalThis.tabctlPage ??= (() => {
     return { form: null, clause: "", why: named || word ? NAMED : null };
   }
 
+  const OFTEN_SENDS = "Enter in a text field often sends it";
+
   // The same for Enter in a text field.
   function judgeEnter(field, allowed) {
     const { form } = field;
     if (field.localName === "input" && form) {
       const button = defaultButton(form);
-      return button
+      const verdict = button
         ? judgeClick(button, button, allowed)
         : (judgeSubmit(form, null, allowed) ?? { clause: "", why: null });
+      const isPost = /^post$/i.test(form.getAttribute("method"));
+      return verdict.why || verdict.error || !isPost || isSearchField(field)
+        ? verdict
+        : { form, clause: "", why: OFTEN_SENDS };
     }
     return {
       form: null,
       clause: "",
-      why: isSearchField(field) ? null : "Enter in a text field often sends it",
+      why: isSearchField(field) ? null : OFTEN_SENDS,
     };
   }
 

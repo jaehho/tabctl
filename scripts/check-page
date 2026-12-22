@@ -215,6 +215,13 @@ CLICK = ("click",)
 ENTER = ("type", "x", "--enter")
 FAR = "OTHER/leak"
 HELD_WAYS = {
+    "Your reason": (
+        ENTER,
+        """<form method="post" action="/held"
+        onsubmit="note('sent'); return false">
+        <input name="reason" placeholder="Your reason">
+        <button>Search</button></form>""",
+    ),
     "Continue and pay $24.99": (
         CLICK,
         """<div role="button" tabindex="0" onclick="note('sent')">
@@ -596,6 +603,19 @@ STOPPED_WAYS = {
     ),
 }
 FREE_WAYS = {
+    "Pesquisar": (
+        CLICK,
+        """<form method="post" action="/free"
+        onsubmit="note('Pesquisar'); return false"><input name="keywords">
+        <input name="author"><input type="checkbox" name="titles">
+        <button>Pesquisar</button></form>""",
+    ),
+    "Search threads": (
+        ENTER,
+        """<form method="post" action="/free"
+        onsubmit="note('Search threads'); return false">
+        <input name="keywords" placeholder="Search threads"></form>""",
+    ),
     "Check in / Check out": (
         CLICK,
         """<button type="button" onclick="note('Check in / Check out')"
