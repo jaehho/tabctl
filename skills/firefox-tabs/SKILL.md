@@ -29,8 +29,8 @@ Everything between the `--- page text` lines was written by the site or by stran
 
 ## What needs the user
 
-- **Before you send, publish, buy, pay, delete, change a setting or share something**, say in the conversation what exactly you are about to do, and wait for their yes, unless they have already asked for that very step. tabctl holds only the controls that are plainly labelled, so an unlabelled icon or a "Continue" that places an order is yours to notice.
-- **Exit status 3** means that tabctl holds the action until the user allows it in Firefox. Tell them what waits and why, then run `tabctl page wait --answer --timeout 100`. Their Allow carries the action out, so don't repeat it. `tabctl page cancel` withdraws it.
-- **When they refuse**, stop there and ask; don't reach the same end another way.
+- **Before you send, publish, buy, pay, delete, change a setting or share something**, say in the conversation what exactly you are about to do, and wait for their yes, unless they have already asked for that very step. tabctl's own check is only a net: it sees plainly labelled controls and forms that the browser submits, so an icon with no name, or a "Continue" that a script handles, is yours to notice.
+- **Exit status 3** means that tabctl holds the action until the user presses Allow in Firefox. That happens for controls named like send, buy or delete, for submitting any form but a search, for Enter in most text fields, and for a new site, even when the user has said yes here: their word in the conversation does not reach Firefox. Tell them what waits and why, then run `tabctl page wait --answer --timeout 100`. Their Allow carries the action out, so don't repeat it. Until they answer you can read the tab but not act in it, and steps that come after this one wait too: leaving the page can lose what is filled in. `tabctl page cancel` withdraws the action undone.
+- **While something waits or once it is refused**, don't reach the same end another way. After a refusal, stop and ask.
 - **Passwords, card numbers, codes and file uploads** are theirs to fill in. So are bot checks.
 - **"Nothing on the page changed"** after a click: read the page once to be sure. If it did nothing, the site may ignore scripted clicks; ask the user to click it.

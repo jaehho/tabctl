@@ -637,7 +637,8 @@ globalThis.tabctlPage ??= (() => {
     }
     const to = URL.parse(given("action") || document.URL, form.baseURI);
     const origin = to?.origin ?? "an unknown address";
-    const clause = `, which submits a form to ${origin}`;
+    const place = origin === location.origin ? "" : ` to ${origin}`;
+    const clause = `, which submits a form${place}`;
     if (!allowed.includes(origin)) {
       const why = `the user has not allowed ${origin} in this tab`;
       return { origin, clause, why };
@@ -913,7 +914,11 @@ globalThis.tabctlPage ??= (() => {
     }
     const terms = { allowed, approved };
     const outcome = await guarded(element, said, terms, () => press(point));
-    return { done: `clicked ${describe(element)}`, ...outcome };
+    const role = roleOf(element);
+    const now = ["checkbox", "radio", "switch"].includes(role)
+      ? `, now ${statesOf(element, role)[0]}`
+      : "";
+    return { done: `clicked ${describe(element)}${now}`, ...outcome };
   }
 
   // Sets a field's text and tells the page as typing would.

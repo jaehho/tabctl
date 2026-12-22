@@ -300,7 +300,7 @@ function hold(tabId, entry, question) {
   entry.question = { id: ++lastQuestionId, ...question };
   entry.answer = null;
   showState(tabId);
-  return { held: { id: entry.question.id, text: question.text } };
+  return { held: describeQuestion(entry.question) };
 }
 
 // The panel (ask.js) asks for the question and brings the answer. Pages
@@ -442,6 +442,10 @@ function handedTab(tabId) {
   return [tabId, entry];
 }
 
+function describeQuestion({ id, text, why = null }) {
+  return { id, text, why };
+}
+
 async function stateOf(tabId, entry) {
   const tab = await markedTab(tabId);
   const { question, answer } = entry;
@@ -451,7 +455,7 @@ async function stateOf(tabId, entry) {
     title: tab.title ?? "",
     loading: tab.status === "loading",
     access: await mayEnter(entry, siteOf(tab.url)),
-    question: question && { id: question.id, text: question.text },
+    question: question && describeQuestion(question),
     answer,
   };
 }
@@ -623,12 +627,9 @@ async function actInPage(tabId, entry, request, approved = null) {
     approved,
   });
   // Only a page that was unloaded gives no result, so the act was done.
-  return (
-    result ?? {
-      done: `${request.kind}: done, and the tab went on to another page`,
-      changed: true,
-    }
-  );
+  const { kind, key = "", ref = "" } = request;
+  const done = `${kind} ${key || ref}: done, and the tab left the page`;
+  return result ?? { done, changed: true };
 }
 
 function askToGo(tabId, entry, url) {
@@ -661,10 +662,11 @@ async function goTo({ tabId: asked, url }) {
 
 async function cancelQuestion({ tabId: asked }) {
   const [tabId, entry] = handedTab(asked);
+  const withdrawn = entry.question && describeQuestion(entry.question);
   entry.question = null;
   const { url } = await browser.tabs.get(tabId);
   await lookAgain(tabId, url);
-  return stateOf(tabId, entry);
+  return { ...(await stateOf(tabId, entry)), withdrawn };
 }
 
 const PAGE_HANDLERS = {

@@ -245,12 +245,18 @@ def cut_text(text: str, limit: int) -> tuple[str, int]:
 # --- Commands ---
 
 
+def describe_question(question: dict) -> str:
+    why = f" ({clean_text(question['why'])})" if question.get("why") else ""
+    return f"waits for the user: {clean_text(question['text'])}{why}"
+
+
 def describe_held(held: dict) -> str:
     return (
-        f"waits for the user: {clean_text(held['text'])}\n"
-        "Nothing has happened yet. Tell the user what you want to do and "
-        "why, and that tabctl's button in Firefox's toolbar, on that tab, "
-        "asks them. Then: tabctl page wait --answer --timeout 100"
+        f"{describe_question(held)}\n"
+        "It has not been done. Tell the user what you want to do and why, "
+        "and to click tabctl's button (now a \"?\") in Firefox's toolbar on "
+        "that tab and choose Allow or Refuse. Then: tabctl page wait "
+        "--answer --timeout 100"
     )
 
 
@@ -288,7 +294,7 @@ def describe_act(result: dict) -> str:
         lines.append(describe_place(result))
     question = result.get("question")
     if question:
-        lines.append(f"waits for the user: {clean_text(question['text'])}")
+        lines.append(describe_question(question))
     return "\n".join(lines)
 
 
@@ -299,8 +305,7 @@ def list_pages(args: argparse.Namespace, ask: Ask) -> int:
         title = clean_text(page["title"])
         lines.append(f"{page['tabId']:>4}  {title}  {clean_text(page['url'])}")
         if page["question"]:
-            text = clean_text(page["question"]["text"])
-            lines.append(f"      waits for the user: {text}")
+            lines.append(f"      {describe_question(page['question'])}")
     nothing = (
         "no tab is handed over: the user does that with tabctl's button in "
         "Firefox's toolbar"
@@ -326,6 +331,8 @@ def read_page(args: argparse.Namespace, ask: Ask) -> int:
             f"\n{left_out} more lines: `--all | grep` finds one, "
             "`--controls` leaves out the text"
         )
+    if page["question"]:
+        fenced += f"\n{describe_question(page['question'])}"
     return report(args, page, fenced)
 
 
@@ -372,7 +379,13 @@ def go_to(args: argparse.Namespace, ask: Ask) -> int:
 
 def cancel_question(args: argparse.Namespace, ask: Ask) -> int:
     state = ask("page-cancel", {"tabId": args.tab})
-    return report(args, state, "nothing waits for the user now")
+    withdrawn = state["withdrawn"]
+    text = (
+        f"withdrawn, not done: {clean_text(withdrawn['text'])}"
+        if withdrawn
+        else "nothing was waiting for the user"
+    )
+    return report(args, state, text)
 
 
 def poll(
@@ -439,7 +452,15 @@ def wait_for_page(args: argparse.Namespace, ask: Ask) -> int:
 
 def report_answer(args: argparse.Namespace, state: dict) -> int:
     if state["question"]:
-        return report(args, {**state, "held": state["question"]}, "")
+        if args.json:
+            return report(args, {**state, "held": state["question"]}, "")
+        print(
+            f"no answer within {args.timeout:g} s; still "
+            f"{describe_question(state['question'])}\n"
+            "Wait again if the user is there, or leave it and tell them; "
+            "`tabctl page cancel` withdraws it"
+        )
+        return HELD_STATUS
     answer = state["answer"]
     if answer is None:
         return report(args, state, "nothing waits for the user")
