@@ -215,6 +215,30 @@ CLICK = ("click",)
 ENTER = ("type", "x", "--enter")
 FAR = "OTHER/leak"
 HELD_WAYS = {
+    "Continue and pay $24.99": (
+        CLICK,
+        """<div role="button" tabindex="0" onclick="note('sent')">
+        <div>Continue and pay $24.99</div></div>""",
+    ),
+    "Review and submit your order": (
+        CLICK,
+        """<div style="cursor: pointer" onclick="note('sent')"
+        >Review and submit your order</div>""",
+    ),
+    "Remove Ann from project": (
+        CLICK,
+        """<a href="/held?remove" data-method="delete" onclick="note('sent')"
+        >Remove Ann from project</a>""",
+    ),
+    "Delete order": (
+        CLICK,
+        """<h3>#1042 <a href="/held?delete">Delete order</a></h3>""",
+    ),
+    "Berater finden": (
+        CLICK,
+        """<form onsubmit="note('sent'); return false">
+        <input name="telefon"><button>Berater finden</button></form>""",
+    ),
     "Submit Query": (
         CLICK,
         """<form method="post" action="/held"

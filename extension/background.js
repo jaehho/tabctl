@@ -95,7 +95,7 @@ async function receive(port, message) {
   }
   const { id, cmd, args } = message;
   try {
-    const handler = HANDLERS[cmd];
+    const handler = Object.hasOwn(HANDLERS, cmd) ? HANDLERS[cmd] : null;
     if (!handler) {
       throw new Error(`unknown command: ${cmd}`);
     }

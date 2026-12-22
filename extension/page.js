@@ -205,6 +205,9 @@ globalThis.tabctlPage ??= (() => {
   // For words of the page that are quoted in tabctl's own: without what
   // would end the quote or turn the rest around.
   const plain = (text) => text.replace(/[\p{Cc}\p{Cf}]/gu, "").replace(/"/g, "'");
+  // An address that a shell takes as it is between single quotes.
+  const inQuotes = (address) =>
+    address.replaceAll("'", "%27").replaceAll("\\", "%5C");
   const squash = (text) => (text ?? "").replace(/\s+/g, " ").trim();
 
   // What is shown in place of an element's children: a component's own
@@ -320,20 +323,30 @@ globalThis.tabctlPage ??= (() => {
     return text || labels[0] || "";
   }
 
+  const TYPED_IN = "[contenteditable]:not([contenteditable=false])";
+
   // The names that the page gives an element, apart from what is in it; with
   // `seen`, without the type that stands in for a button's missing name.
   function givenNames(element, { seen = false } = {}) {
     const root = element.getRootNode();
     const labelledBy = (element.getAttribute("aria-labelledby") ?? "")
       .split(/\s+/)
-      .map((id) => id && squash(root.getElementById?.(id)?.textContent))
+      .map((id) => id && root.getElementById?.(id))
+      // What is typed there is no name, and may be a secret.
+      .filter((e) => e && !e.isContentEditable && !e.querySelector(TYPED_IN))
+      .map((e) => squash(e.textContent))
       .filter(Boolean)
       .join(" ");
     const isButton = element.localName === "input" && isPressed(element);
     return [
       labelledBy,
       squash(element.getAttribute("aria-label")),
-      squash([...(element.labels ?? [])].map((l) => l.innerText).join(" ")),
+      squash(
+        [...(element.labels ?? [])]
+          .filter((l) => !l.querySelector(TYPED_IN))
+          .map((l) => l.innerText)
+          .join(" "),
+      ),
       isButton
         ? squash(element.value) || element.alt || (seen ? "" : element.type)
         : "",
@@ -441,14 +454,18 @@ globalThis.tabctlPage ??= (() => {
 
   // Whether a field holds something that must not leave the page.
   function isSecret(element) {
-    if (element.type === "password") {
+    const isField =
+      ["input", "select", "textarea"].includes(element.localName) ||
+      isEditingHost(element);
+    const isDotted = () =>
+      !["", "none"].includes(getComputedStyle(element).webkitTextSecurity);
+    if (element.type === "password" || (isField && isDotted())) {
       passwords.add(element);
     }
     return (
       passwords.has(element) ||
       SECRET_AUTOCOMPLETE.test(element.getAttribute("autocomplete") ?? "") ||
-      ((["input", "select", "textarea"].includes(element.localName) ||
-        isEditingHost(element)) &&
+      (isField &&
         !isPressed(element) &&
         [
           element.name,
@@ -803,8 +820,8 @@ globalThis.tabctlPage ??= (() => {
   // Parts of a name in which such a word is a noun: "Sort by order date",
   // "Order #1042".
   const NOUNS = new RegExp(
-    "^remove (?=sort|filter)|\\bcheck[- ]?in\\b.*\\bcheck[- ]?out\\b|(ascending|descending|sort) order\\b|" +
-      "\\b(order|purchase|publish|post|book|share)s? (date|history|number|id|" +
+    "^remove (?=(sort|filter)(s|ing)?\\b)|\\bcheck[- ]?in\\b.*\\bcheck[- ]?out\\b|(ascending|descending|sort) order\\b|" +
+      "\\b(order|purchase|publish|post|share)s? (date|history|number|id|" +
       "total|type|count|price)\\b|\\border (status|details?|overview|list)\\b|" +
       "^(order|post) #\\d+$",
     "giu",
@@ -821,6 +838,8 @@ globalThis.tabctlPage ??= (() => {
       const verbs = asRead(name).replace(NOUNS, " ");
       return anyOf(word(`${DELETES}|${SENDS}`), new RegExp(KOREAN, "u"))(verbs);
     },
+    // "Continue and pay", "Click here to buy".
+    further: anyOf(word(`(and|&|to) (${DELETES}|${SENDS})`)),
     deletes: anyOf(word(DELETES), /삭제|제거|탈퇴/u),
     // A long text that takes clicks: as its first word.
     text: anyOf(new RegExp(`^${SURELY}(${DELETES}|${SENDS})(?![\\p{L}\\p{N}])`, "iu")),
@@ -839,7 +858,11 @@ globalThis.tabctlPage ??= (() => {
         "iu",
       ),
       new RegExp(`^(${SENDS}) [€$£₩]? ?\\d`, "iu"),
-      new RegExp(`^(unsubscribe|(${DELETES}) (this|these|your|my|it|all)\\b)`, "iu"),
+      new RegExp(
+        "^(unsubscribe|cancel (my|your|this|these)|" +
+          `(${DELETES}) (this|these|your|my|it|all|(the )?selected))\\b`,
+        "iu",
+      ),
       new RegExp(`^(${DELETES})(?![\\p{L}\\p{N}])(\\s+\\S+){0,2}$`, "iu"),
       new RegExp(`^(${SENDS})( now)?$`, "iu"),
       new RegExp(`^(${KOREAN})(하기)?$`, "u"),
@@ -888,6 +911,11 @@ globalThis.tabctlPage ??= (() => {
     return reached;
   }
 
+  // Links whose markup says that a script handles them: Rails, Turbo, htmx.
+  const SCRIPTED =
+    "[onclick], [data-method], [data-remote], [data-confirm], " +
+    "[data-turbo-method], [data-turbo-confirm], [hx-delete], [hx-post]";
+
   // Whether a link only leads somewhere. One to the page it is on is a
   // button in all but name; "#/orders" is how some sites name a page.
   function isPlainLink(element) {
@@ -915,6 +943,21 @@ globalThis.tabctlPage ??= (() => {
   // innermost thing there that takes clicks.
   function pressedIn(reached) {
     return reached.find((e) => isControl(e) || isClickable(e));
+  }
+
+  // How many blocks in an element have words of their own. A button has one,
+  // however deep its markup puts it; a card has a title and more.
+  function blocksIn(element) {
+    const BLOCKS = "p, div, li, td, time, h1, h2, h3, h4, h5, h6";
+    const blocks = new Set();
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      if (/\p{L}/u.test(walker.currentNode.data)) {
+        const block = walker.currentNode.parentElement.closest(BLOCKS);
+        blocks.add(block && element.contains(block) ? block : element);
+      }
+    }
+    return blocks.size;
   }
 
   // Whether an element says by its name that it sends, spends or deletes.
@@ -948,7 +991,9 @@ globalThis.tabctlPage ??= (() => {
     const heading = element.closest("h1, h2, h3, h4, h5, h6, [role=heading]");
     const isTitle =
       heading !== null &&
-      !/\p{L}/u.test(heading.textContent.replace(element.textContent, ""));
+      !/[\p{L}\p{N}]/u.test(
+        heading.textContent.replace(element.textContent, ""),
+      );
     if (
       isPlainLink(element) &&
       !isTitle &&
@@ -959,7 +1004,7 @@ globalThis.tabctlPage ??= (() => {
     return names.filter(Boolean).some((name) => {
       // It leads nowhere: its script does what it is named for.
       const isLink = isPlainLink(element);
-      if (isLink && !isTitle && element.hasAttribute("onclick")) {
+      if (isLink && !isTitle && element.matches(SCRIPTED)) {
         return SAYS.scripted(name);
       }
       if (isLink || (!control && !pressed.includes(element))) {
@@ -969,9 +1014,7 @@ globalThis.tabctlPage ??= (() => {
         return SAYS.entry(name);
       }
       // A card or a chat's entry may be a "button" by its role.
-      const isCard = element.querySelector(
-        "p, div, img, ul, table, time, h1, h2, h3, h4, h5, h6, [role=heading]",
-      );
+      const isCard = blocksIn(element) > 1;
       const isButton =
         ["button", "input"].includes(element.localName) || (control && !isCard);
       if (isButton || (name.length <= SHORT_NAME && name.split(" ").length < 4)) {
@@ -981,7 +1024,8 @@ globalThis.tabctlPage ??= (() => {
       const isShort = name.length <= SHORT_NAME;
       return (
         SAYS.text(name) ||
-        (isShort && (SAYS.deletes(name) || SAYS.link(name)))
+        (isShort &&
+          (SAYS.deletes(name) || SAYS.link(name) || SAYS.further(name)))
       );
     });
   }
@@ -1021,7 +1065,12 @@ globalThis.tabctlPage ??= (() => {
     const isText = (f) => isTypedIn(f) || f.localName === "output";
     const typed = fields.filter(isText);
     const asks = searches(says) && !isVague && !MAKES.test(says);
-    if (asks && !isPost && (isGet || !typed.some(isContact))) {
+    // One address alone may be where to look for a shop.
+    const isLead =
+      typed.some(isContact) ||
+      (typed.length > 1 &&
+        typed.some((f) => ADDRESSES.test(inWords(f.name || nameOf(f)))));
+    if (asks && !isPost && (isGet || !isLead)) {
       return fields.length > 0 && !SAYS.deletes(says);
     }
     // A script that posts a form names no button. In ASP.NET one form is
@@ -1077,15 +1126,21 @@ globalThis.tabctlPage ??= (() => {
   const isContact = (field) =>
     ["email", "tel"].includes(field.type) ||
     [field.name, field.id, nameOf(field)].some((name) =>
-      /\b(e ?mail|phone|mobile|tel)\b/i.test(inWords(name ?? "")),
+      CONTACTS.test(inWords(name ?? "")),
     );
+  const CONTACTS =
+    /(?<!\p{L})(e ?mail|mail|phone|mobile|tel|telefone?|teléfono|téléphone|handy|móvil|celular|correo|courriel)(?!\p{L})|이메일|연락처|전화|휴대폰/iu;
+  const ADDRESSES =
+    /(?<!\p{L})(address|adresse?|endereço|dirección)(?!\p{L})|주소/iu;
   const VAGUE = /^(ok|submit|submit query|확인|enviar|envoyer|absenden|제출)[^\p{L}]*$/iu;
   const GOES =
     /^(go|apply|show|view|explore|browse|next|prev(ious)?|more|(show|load) more|refresh|sort|reset|clear|anzeigen|los|weiter|zurück|mehr|ir|aplicar|ver|siguiente|anterior|seguinte|más|mais|voir|suivant|précédent|적용|보기|다음|이전)[^\p{L}]*$/iu;
   const SEARCHES =
-    /(?<!\p{L})(?:search|query|find|filter|keyword|look ?up|buscar|pesquis|procur|recherch|suche|suchb|suchw|filtr|zoek|cerca|ricerca|szukaj|sök|søg|поиск|найти|искать|بحث|検索|搜索|搜尋|搜寻|검색|찾)/iu;
+    /(?<!\p{L})(?:search|find|filter|keyword|look ?up|buscar|pesquis|procur(?:ar|a|e)(?!\p{L})|recherch|suche|suchb|suchw|filtr|zoek|cerca|ricerca|szukaj|sök|søg|поиск|найти|искать|بحث|検索|搜索|搜尋|搜寻|검색|찾)/iu;
   // As the start of a word: not in "researcher" or "jquery".
   const searches = (name) => SEARCHES.test(inWords(name ?? ""));
+  // The page's author calls a search "query"; to a visitor it is a question.
+  const isQuery = (name) => /(?<!\p{L})query/iu.test(inWords(name ?? ""));
 
   function looksUp(element) {
     const names = [element.name, element.id, element.placeholder];
@@ -1097,6 +1152,7 @@ globalThis.tabctlPage ??= (() => {
           // "How did you find us?" is no search.
           (name) => searches(name) && !/\?$/.test(name),
         ) ||
+          [element.name, element.id].some(isQuery) ||
           element.name === "q")) ||
       (element.localName === "textarea" && element.name === "q") ||
       element.getAttribute("role") === "searchbox"
@@ -1935,15 +1991,15 @@ globalThis.tabctlPage ??= (() => {
         if (!event.isTrusted || !event.persisted) {
           return;
         }
-        const isHandedOver = await browser.runtime
+        // Wrapped before the answer comes: the page may move the tab at once.
+        const asking = browser.runtime
           .sendMessage({ what: "is-handed-over" })
           .catch(() => false);
-        if (!isHandedOver) {
+        [window, ...placesIn(document)]
+          .filter((place) => place.document)
+          .forEach(wrapIn);
+        if (!(await asking)) {
           end.abort();
-        } else if (!signal.aborted) {
-          [window, ...placesIn(document)]
-            .filter((place) => place.document)
-            .forEach(wrapIn);
         }
       },
       heard,
@@ -2025,7 +2081,7 @@ globalThis.tabctlPage ??= (() => {
         (frame) =>
           frame.sandbox.contains("allow-top-navigation") &&
           !documentIn(frame) &&
-          !CAPTCHA.test(frame.src) &&
+          !(CAPTCHA.test(frame.src) && !frame.hasAttribute("srcdoc")) &&
           !accepted.has(frame),
       );
 
@@ -2258,7 +2314,7 @@ globalThis.tabctlPage ??= (() => {
         return {
           error:
             "the link opens a new tab, which would not be handed over; in " +
-            `this tab: tabctl page go '${address.replaceAll("'", "%27")}'`,
+            `this tab: tabctl page go '${inQuotes(address)}'`,
         };
       }
       if (!allowed.includes(new URL(address).origin)) {
@@ -2557,6 +2613,10 @@ globalThis.tabctlPage ??= (() => {
     }
     const typed = isTypedIn(element) && !isSecret(element);
     const text = typed ? squash(element.value ?? element.innerText) : "";
+    const button =
+      key === "Enter" && element.localName === "input" && element.form
+        ? defaultButton(element.form)
+        : null;
     const shown = plain(text);
     const rest =
       shown.length > NAME_LIMIT
@@ -2566,7 +2626,9 @@ globalThis.tabctlPage ??= (() => {
       `press ${key} in ${describe(element)}` +
       (key === "Enter" && text
         ? `, which holds "${cut(shown, NAME_LIMIT)}"${rest}`
-        : "");
+        : "") +
+      // Enter in a form does what its first button does.
+      (button ? `, which presses ${describe(button)}` : "");
     let form = null;
     if (key === "Enter") {
       // Elsewhere Enter is a click by another name, and may reach a field's
