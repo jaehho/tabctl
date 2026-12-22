@@ -109,18 +109,20 @@ tabctl page cancel                # withdraw what waits for you
 
 - click something whose name says that it sends, publishes, buys, pays or deletes, in English, Portuguese, Spanish, French, German or Korean;
 - submit a form that is not a search, or press Enter in a text field that is not a search field;
-- do anything for the first time in a page with an embedded frame that may send the whole tab elsewhere (a sandboxed one with `allow-top-navigation`), since Firefox does not announce that;
+- do anything for the first time in a page with an embedded frame that may send the whole tab elsewhere (a sandboxed one with `allow-top-navigation`), since Firefox does not announce that. Google's reCAPTCHA, which is on many ordinary pages, is left out;
 - go to a site you have not allowed in that tab, or send a form there, by an address, a link or whatever a click sets off in the page. Each host and port counts as a site of its own.
 
 Firefox does not tell an extension of every way in which a tab moves, so these are not held back, also when an agent's action sets them off: a server that redirects, a page that sends the tab on as it loads (as single sign-on does), and an embedded frame that sends the tab to another address of the same site, such as `pay.example.org` beside `app.example.org`, or anywhere if you allow pop-ups there. If the tab ends up on a site you have not allowed, the agent can neither read nor act there until you allow it. The button shows a "?" as soon as it does, and names the site when you point at it or click it.
 
 Forms and sites are not judged by how a page is written: Firefox itself announces every form that is sent from the pages tabctl can see into, wherever it goes, and, but for the ways above, every address that the tab is about to load, and tabctl stops what you have not allowed. It keeps doing so after the agent's last action, until you click or press a key in the page, answer a dialog of its or take the tab back. What is stopped then, and cannot be told for certain to come from the action (a form that a script sends a moment later), is not put to you as a question: the agent is told, the button shows a "!" and says what it was, and you can do it yourself. While you are clicking or typing in the page yourself, and for five seconds after, the agent waits.
 
-The names are only a net. A page's script can send what it likes without a form, so an icon with no name, or a "Continue" that places an order by script, goes through. Hand over only what you would let the agent act on. A site's own scripts can also send what is typed there wherever they like, as they always could, with or without an agent, so hand over tabs of sites you trust with it.
+The names are only a net. A page's script can send what it likes without a form, so an icon with no name, or a "Continue" that places an order by script, goes through, and so does a link such as "Buy tickets", which most often leads to a page that says more. Hand over only what you would let the agent act on. A site's own scripts can also send what is typed there wherever they like, as they always could, with or without an agent, so hand over tabs of sites you trust with it.
 
 An Allow does what the panel shows and nothing else: the control, the text around it, and the whole address. If any of that has changed by the time you press it, nothing is done and you are asked again. For a button named to send, buy or delete, that includes a form that its script then sends to the same site. What the fields of a form hold is not shown. An Allow can also lead to a second question, such as the form that a button's script then sends.
 
 **What an agent does not get:** what is in a password, card or one-time-code field, which it cannot fill in either. A field counts as one by its type, its `autocomplete` or its name, id, label or placeholder, so one that a site labels as nothing of the kind is read like any other, and so may be a password that the page was already showing as plain text when you handed the tab over. It cannot upload files.
+
+**Firefox's Back button** passes over pages that only the agent has been on, since you never clicked in them. It may be greyed out if you never clicked in the tab at all. That is Firefox's rule for any page that a script opens.
 
 **What a page can do to an agent.** A page's text can try to give the agent instructions. `read` puts it between two lines with a random mark that the page cannot know, and removes characters that cannot be seen, but whether the agent keeps to your instructions is up to the agent.
 

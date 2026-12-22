@@ -572,6 +572,17 @@ STOPPED_WAYS = {
     ),
 }
 FREE_WAYS = {
+    "Check in / Check out": (
+        CLICK,
+        """<button type="button" onclick="note('Check in / Check out')"
+        >Check in / Check out</button>""",
+    ),
+    "Your order has shipped": (
+        CLICK,
+        """<div style="cursor: pointer; width: 160px; text-align: center"
+        onclick="note('Your order has shipped')"
+        >Your <mark>order</mark> has shipped</div>""",
+    ),
     "Tools": (
         CLICK,
         """<style>#tools{opacity:0;position:absolute;width:60px;height:20px}

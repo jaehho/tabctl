@@ -803,7 +803,7 @@ globalThis.tabctlPage ??= (() => {
   // Parts of a name in which such a word is a noun: "Sort by order date",
   // "Order #1042".
   const NOUNS = new RegExp(
-    "^remove (?=sort|filter)|(ascending|descending|sort) order\\b|" +
+    "^remove (?=sort|filter)|\\bcheck[- ]?in\\b.*\\bcheck[- ]?out\\b|(ascending|descending|sort) order\\b|" +
       "\\b(order|purchase|publish|post|book|share)s? (date|history|number|id|" +
       "total|type|count|price)\\b|\\border (status|details?|overview|list)\\b|" +
       "^(order|post) #\\d+$",
@@ -974,9 +974,15 @@ globalThis.tabctlPage ??= (() => {
       );
       const isButton =
         ["button", "input"].includes(element.localName) || (control && !isCard);
-      return isButton || name.length <= SHORT_NAME
-        ? SAYS.button(name)
-        : SAYS.text(name);
+      if (isButton || (name.length <= SHORT_NAME && name.split(" ").length < 4)) {
+        return SAYS.button(name);
+      }
+      // "Your order has shipped" is a line of text that takes clicks.
+      const isShort = name.length <= SHORT_NAME;
+      return (
+        SAYS.text(name) ||
+        (isShort && (SAYS.deletes(name) || SAYS.link(name)))
+      );
     });
   }
 
@@ -1054,7 +1060,12 @@ globalThis.tabctlPage ??= (() => {
       marked ||
       searches(given("action")) ||
       typed.some((f) => f.type === "search" || f.name === "q");
-    return others.length === 0 && (isPlain || (!isPost && !isVague));
+    // A list beside the field may narrow the search.
+    const isList = others.every((f) => f.localName === "select");
+    return (
+      (others.length === 0 && (isPlain || (!isPost && !isVague))) ||
+      (isList && isPlain && !isPost && !isVague)
+    );
   }
   // One end of a range in a filter, such as "low-price".
   const isBound = (field) =>
@@ -1191,10 +1202,14 @@ globalThis.tabctlPage ??= (() => {
     const pressed = [aimedAt, pressedIn(reached)];
     // A word that stands alone where the click lands may well be a button,
     // though nothing in the page says so.
+    // One that is only marked in a longer text, as a searched word is, says
+    // no more than the text does.
+    const isMarked = (e) => ["mark", "em", "b", "strong"].includes(e.localName);
     const under = reached.slice(0, Math.max(reached.indexOf(aimedAt), 0));
     const word = under.some(
       (e) =>
         !isControl(e) &&
+        !isMarked(e) &&
         !SETS.has(roleOf(aimedAt)) &&
         SAYS.entry(contentName(e)),
     );
@@ -1997,6 +2012,12 @@ globalThis.tabctlPage ??= (() => {
     "a frame in this page may send the tab to any site, which tabctl could " +
     "not stop; asked once for this page";
 
+  // Google's own frame, on many ordinary pages, may do so too, but only
+  // tells people from programs. A page that is written to misuse its address
+  // could send what it likes elsewhere without it.
+  const CAPTCHA =
+    /^https:\/\/www\.(google\.com|recaptcha\.net)\/recaptcha\//;
+
   const moversIn = () =>
     [document, ...placesIn(document).map((place) => place.document ?? place)]
       .flatMap((root) => [...root.querySelectorAll("iframe[sandbox]")])
@@ -2004,6 +2025,7 @@ globalThis.tabctlPage ??= (() => {
         (frame) =>
           frame.sandbox.contains("allow-top-navigation") &&
           !documentIn(frame) &&
+          !CAPTCHA.test(frame.src) &&
           !accepted.has(frame),
       );
 

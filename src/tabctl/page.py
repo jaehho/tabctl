@@ -371,7 +371,9 @@ def type_text(args: argparse.Namespace, ask: Ask) -> int:
     typed = {"ref": args.ref, "text": args.text, "append": args.append}
     if not args.enter:
         return act_on_page(args, ask, **typed)
-    act(ask, {"tabId": args.tab, "kind": "type", **typed})
+    filled = act(ask, {"tabId": args.tab, "kind": "type", **typed})
+    if "held" in filled:
+        return report(args, filled, "")
     result = act(
         ask,
         {"tabId": args.tab, "kind": "press", "key": "Enter", "ref": args.ref},
