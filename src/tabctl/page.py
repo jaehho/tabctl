@@ -286,7 +286,8 @@ def describe_act(result: dict) -> str:
     """What was done, and what is worth knowing about how it went."""
     lines = [clean_text(result["done"])]
     if result.get("reads") is not None:
-        lines.append(f"the field now reads: {clean_text(result['reads'])}")
+        reads = clean_text(result["reads"])
+        lines.append(f'the field now reads: "{reads}"')
     if not result.get("changed", True) and not result.get("loading"):
         lines.append(
             "nothing on the page has changed yet: `tabctl page wait`, then "

@@ -215,6 +215,41 @@ CLICK = ("click",)
 ENTER = ("type", "x", "--enter")
 FAR = "OTHER/leak"
 HELD_WAYS = {
+    "Submit Query": (
+        CLICK,
+        """<form method="post" action="/held"
+        onsubmit="note('sent'); return false">
+        <input name="fullname"><input name="email">
+        <button>Submit Query</button></form>""",
+    ),
+    "Find my agent": (
+        CLICK,
+        """<form method="post" action="/held"
+        onsubmit="note('sent'); return false">
+        <input name="fullname"><input name="email">
+        <button>Find my agent</button></form>""",
+    ),
+    "Finalize request": (
+        CLICK,
+        """<form method="post" action="/held" id="whole">
+        <input name="reason"><button>Search the site</button>
+        <a href="javascript:__doPostBack()">Finalize request</a></form>
+        <script>function __doPostBack() { whole.submit() }</script>""",
+    ),
+    "Yes, delete my account and all of its data": (
+        CLICK,
+        """<a href="#" onclick="note('sent'); return false"
+        >Yes, delete my account and all of its data</a>""",
+    ),
+    "Delete customer": (
+        CLICK,
+        """<h3>Acme Ltd <a href="/held?delete">Delete customer</a></h3>""",
+    ),
+    "Filter messages, delete the rest": (
+        CLICK,
+        """<button type="button" onclick="note('sent')"
+        >Filter messages, delete the rest</button>""",
+    ),
     "Submit 1": (
         CLICK,
         """<form method="post" action="/held" onsubmit="note('sent');

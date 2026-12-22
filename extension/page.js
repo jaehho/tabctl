@@ -188,6 +188,15 @@ globalThis.tabctlPage ??= (() => {
     );
   }
 
+  // Whether this is a part of the page that is typed in as a password.
+  function isInSecret(node) {
+    let host = node.isContentEditable ? node : null;
+    while (host && !isEditingHost(host)) {
+      host = host.parentElement;
+    }
+    return host !== null && isSecret(host);
+  }
+
   // Without the half of a character that a cut may leave.
   const cut = (text, limit) =>
     text.length > limit
@@ -260,6 +269,9 @@ globalThis.tabctlPage ??= (() => {
         return;
       }
       const inside = node !== element;
+      if (inside && isEditingHost(node) && isSecret(node)) {
+        return;
+      }
       const style = getComputedStyle(node);
       if (!node.checkVisibility() && style.display !== "contents") {
         return;
@@ -293,7 +305,7 @@ globalThis.tabctlPage ??= (() => {
       }
     }
 
-    for (const child of shownIn(element)) {
+    for (const child of isInSecret(element) ? [] : shownIn(element)) {
       visit(child, true);
     }
     return {
@@ -438,9 +450,13 @@ globalThis.tabctlPage ??= (() => {
       ((["input", "select", "textarea"].includes(element.localName) ||
         isEditingHost(element)) &&
         !isPressed(element) &&
-        [element.name, element.id, element.placeholder, nameOf(element)].some(
-          (name) => SECRET_NAME.test(inWords(name ?? "")),
-        ))
+        [
+          element.name,
+          element.id,
+          element.placeholder,
+          element.getAttribute("title"),
+          ...givenNames(element),
+        ].some((name) => SECRET_NAME.test(inWords(name ?? ""))))
     );
   }
 
@@ -589,6 +605,10 @@ globalThis.tabctlPage ??= (() => {
         (!named || named === WRAPPED) &&
         !CONTROLS.has(role) &&
         isClickable(node);
+      if (!role && isEditingHost(node) && isSecret(node)) {
+        text += " [secret: its content is not shown] ";
+        return;
+      }
       if (!role && !clickable) {
         const cell = node.localName === "td" || node.localName === "th";
         if (block && !cell) {
@@ -751,7 +771,8 @@ globalThis.tabctlPage ??= (() => {
   // here, and nothing else.
   const DELETES =
     "delete|remove|erase|discard|trash|deactivate|unsubscribe|" +
-    "cancel (my|your|this|the|subscription|order|booking|plan)|" +
+    "cancel (my|your|this|the|subscription|order|booking|plan|appointment|" +
+    "membership|reservation|account)|" +
     "eliminar|apagar|excluir|remover|descartar|borrar|" +
     "supprimer|effacer|löschen|entfernen";
   const SENDS =
@@ -779,24 +800,44 @@ globalThis.tabctlPage ??= (() => {
   // How a name has to say it, by what bears the name.
   const PLACES =
     /(history|details?|status|list|page|settings|overview|orders|guide|faq|info|policy)$/i;
-  const NOUNS =
-    /^((remove )?(sort|filter)(?!.*(\band\b|&)).*|(order|purchase|transfer|publish|post|book)s? (date|history|number|id|total|type|count|price)|order (status|details?|overview|list)|(order|post) #\d+)$/i;
+  // Parts of a name in which such a word is a noun: "Sort by order date",
+  // "Order #1042".
+  const NOUNS = new RegExp(
+    "^remove (?=sort|filter)|(ascending|descending|sort) order\\b|" +
+      "\\b(order|purchase|publish|post|book|share)s? (date|history|number|id|" +
+      "total|type|count|price)\\b|\\border (status|details?|overview|list)\\b|" +
+      "^(order|post) #\\d+$",
+    "giu",
+  );
   // What a link that sends or buys says it does it with.
   const THINGS =
     "(it|(your |my |the |an? )?(order|message|payment|reply|e?mail|purchase|" +
-    "booking|reservation|request|comment|review|bid))";
+    "booking|reservation|request|comment|review|bid|item|money|invoice|" +
+    "invitation|application|appointment|pull request|changes))";
+  const SURELY = "((yes|permanently|(agree|accept) (and|&)),? )*";
   const SAYS = {
-    // A button: anywhere in its name, unless that names a column or a
-    // thing, such as "Sort by order date" or "Order #1042".
-    button: (name) =>
-      !NOUNS.test(asRead(name)) &&
-      anyOf(word(`${DELETES}|${SENDS}`), new RegExp(KOREAN, "u"))(name),
+    // A button: anywhere in its name.
+    button: (name) => {
+      const verbs = asRead(name).replace(NOUNS, " ");
+      return anyOf(word(`${DELETES}|${SENDS}`), new RegExp(KOREAN, "u"))(verbs);
+    },
+    deletes: anyOf(word(DELETES), /삭제|제거|탈퇴/u),
     // A long text that takes clicks: as its first word.
-    text: anyOf(new RegExp(`^(${DELETES}|${SENDS})(?![\\p{L}\\p{N}])`, "iu")),
+    text: anyOf(new RegExp(`^${SURELY}(${DELETES}|${SENDS})(?![\\p{L}\\p{N}])`, "iu")),
     // A link: "Order" may well order, "Order history" is a place to go,
     // and "Remove the old parser from the docs" is a title.
     link: anyOf(
-      new RegExp(`^(yes,? )?(${SENDS}|place)( ${THINGS})?( now)?$`, "iu"),
+      new RegExp(
+        `^${SURELY}(${SENDS}|place|complete)( ${THINGS})?` +
+          `( (and|&) (${SENDS})( ${THINGS})?)?( now)?$`,
+        "iu",
+      ),
+      new RegExp(`^((yes|permanently),? )+(${DELETES}|${SENDS})\\b`, "iu"),
+      new RegExp(
+        `^(${DELETES}) .*\\bfrom (my |your |the )?` +
+          "(basket|cart|bag|(wish ?)?list|favou?rites)$",
+        "iu",
+      ),
       new RegExp(`^(${SENDS}) [€$£₩]? ?\\d`, "iu"),
       new RegExp(`^(unsubscribe|(${DELETES}) (this|these|your|my|it|all)\\b)`, "iu"),
       new RegExp(`^(${DELETES})(?![\\p{L}\\p{N}])(\\s+\\S+){0,2}$`, "iu"),
@@ -904,7 +945,10 @@ globalThis.tabctlPage ??= (() => {
     // A cart's "×" is labelled "Remove Beanie with Logo from cart". A title
     // like that is what the link shows.
     const deletes = new RegExp(`^(${DELETES})(?![\\p{L}\\p{N}])`, "iu");
-    const isTitle = element.closest("h1, h2, h3, h4, h5, h6, [role=heading]");
+    const heading = element.closest("h1, h2, h3, h4, h5, h6, [role=heading]");
+    const isTitle =
+      heading !== null &&
+      !/\p{L}/u.test(heading.textContent.replace(element.textContent, ""));
     if (
       isPlainLink(element) &&
       !isTitle &&
@@ -925,7 +969,11 @@ globalThis.tabctlPage ??= (() => {
         return SAYS.entry(name);
       }
       // A card or a chat's entry may be a "button" by its role.
-      const isButton = ["button", "input"].includes(element.localName);
+      const isCard = element.querySelector(
+        "p, div, img, ul, table, time, h1, h2, h3, h4, h5, h6, [role=heading]",
+      );
+      const isButton =
+        ["button", "input"].includes(element.localName) || (control && !isCard);
       return isButton || name.length <= SHORT_NAME
         ? SAYS.button(name)
         : SAYS.text(name);
@@ -964,17 +1012,24 @@ globalThis.tabctlPage ??= (() => {
     const button = submitter ?? [...form.elements].find(isSubmitter);
     const says = button ? nameOf(button) || contentName(button) : "";
     const isVague = VAGUE.test(says);
-    if (searches(says)) {
-      return fields.length > 0;
+    const isText = (f) => isTypedIn(f) || f.localName === "output";
+    const typed = fields.filter(isText);
+    const asks = searches(says) && !isVague && !MAKES.test(says);
+    if (asks && !isPost && (isGet || !typed.some(isContact))) {
+      return fields.length > 0 && !SAYS.deletes(says);
+    }
+    // A script that posts a form names no button. In ASP.NET one form is
+    // around the whole page, with a search in its header.
+    if (isPost && !submitter) {
+      return false;
     }
     // "Add member" beside a field to look one up does more than search. A
     // form marked as a search has a button in any language.
-    const isKnown = GOES.test(says) || isVague || (marked && !isPost);
-    if (/\p{L}/u.test(says) && (!isKnown || SAYS.button(says)) && !isVague) {
+    const isKnown = asks || GOES.test(says) || (marked && !isPost);
+    const acts = asks ? SAYS.deletes(says) : SAYS.button(says);
+    if (/\p{L}/u.test(says) && (!isKnown || acts) && !isVague) {
       return false;
     }
-    const isText = (f) => isTypedIn(f) || f.localName === "output";
-    const typed = fields.filter(isText);
     const others = fields.filter(
       (f) => !isText(f) && f.localName !== "fieldset",
     );
@@ -995,6 +1050,7 @@ globalThis.tabctlPage ??= (() => {
     }
     // Posted, or sent by its script: "Search people" may pick someone.
     const isPlain =
+      asks ||
       marked ||
       searches(given("action")) ||
       typed.some((f) => f.type === "search" || f.name === "q");
@@ -1005,9 +1061,16 @@ globalThis.tabctlPage ??= (() => {
     /^((min|max|low|high|from|to|start|end)(imum)?( (price|date|year))?|(price|date|year) (min|max|low|high|from|to|start|end))$/i.test(
       inWords(field.name || field.id).trim(),
     );
-  const VAGUE = /^(ok|submit|확인|enviar|envoyer|absenden|제출)[^\p{L}]*$/iu;
+  // "Save search" and "Add keyword" make something.
+  const MAKES = /^(save|create|add|new|edit)\b/i;
+  const isContact = (field) =>
+    ["email", "tel"].includes(field.type) ||
+    [field.name, field.id, nameOf(field)].some((name) =>
+      /\b(e ?mail|phone|mobile|tel)\b/i.test(inWords(name ?? "")),
+    );
+  const VAGUE = /^(ok|submit|submit query|확인|enviar|envoyer|absenden|제출)[^\p{L}]*$/iu;
   const GOES =
-    /^(go|apply|show|view|explore|browse|next|prev(ious)?|more|(show|load) more|update|refresh|sort|reset|clear|anzeigen|los|weiter|zurück|mehr|ir|aplicar|ver|siguiente|anterior|seguinte|más|mais|voir|suivant|précédent|적용|보기|다음|이전)[^\p{L}]*$/iu;
+    /^(go|apply|show|view|explore|browse|next|prev(ious)?|more|(show|load) more|refresh|sort|reset|clear|anzeigen|los|weiter|zurück|mehr|ir|aplicar|ver|siguiente|anterior|seguinte|más|mais|voir|suivant|précédent|적용|보기|다음|이전)[^\p{L}]*$/iu;
   const SEARCHES =
     /(?<!\p{L})(?:search|query|find|filter|keyword|look ?up|buscar|pesquis|procur|recherch|suche|suchb|suchw|filtr|zoek|cerca|ricerca|szukaj|sök|søg|поиск|найти|искать|بحث|検索|搜索|搜尋|搜寻|검색|찾)/iu;
   // As the start of a word: not in "researcher" or "jquery".
@@ -1019,7 +1082,10 @@ globalThis.tabctlPage ??= (() => {
       element.type === "search" ||
       (element.localName === "input" &&
         isTypedIn(element) &&
-        ([...names, nameOf(element)].some(searches) ||
+        ([...names, nameOf(element)].some(
+          // "How did you find us?" is no search.
+          (name) => searches(name) && !/\?$/.test(name),
+        ) ||
           element.name === "q")) ||
       (element.localName === "textarea" && element.name === "q") ||
       element.getAttribute("role") === "searchbox"
@@ -1649,13 +1715,7 @@ globalThis.tabctlPage ??= (() => {
     // Puts make(own) in the place of the page's function owner[name] until
     // the guard ends. `own` is that function, for a wrapper to call.
     function wrap(view, owner, name, make) {
-      const own = owner[name];
-      const isInherited = !Object.hasOwn(owner, name);
-      const wrapper = exportFunction(make(own), view);
-      owner[name] = wrapper;
-      // What the page gets is not the same object as `wrapper`.
-      const placed = owner[name];
-      signal.addEventListener("abort", () => {
+      const putBack = () => {
         try {
           if (owner[name] !== placed) {
             return;
@@ -1668,8 +1728,19 @@ globalThis.tabctlPage ??= (() => {
         } catch {
           // The frame has gone.
         }
-      });
+      };
+      const own = owner[name];
+      const isInherited = !Object.hasOwn(owner, name);
+      const wrapper = exportFunction(make(own), view);
+      owner[name] = wrapper;
+      // What the page gets is not the same object as `wrapper`.
+      const placed = owner[name];
+      wraps.push(putBack);
     }
+
+    const wraps = [];
+    const unwrap = () => wraps.splice(0).forEach((putBack) => putBack());
+    signal.addEventListener("abort", unwrap);
 
     // What no event tells of, or tells too late.
     function wrapIn(view) {
@@ -1840,13 +1911,24 @@ globalThis.tabctlPage ??= (() => {
 
     listenIn(window);
     listenInNew();
-    // Firefox may keep the page, timers and all, and show it again on Back.
+    // Firefox may keep the page, timers and all, and show it again on Back,
+    // when this extension may have gone or the tab been taken back.
+    window.addEventListener("pagehide", (e) => e.isTrusted && unwrap(), heard);
     window.addEventListener(
       "pageshow",
       async (event) => {
-        const what = "is-handed-over";
-        if (event.isTrusted && !(await browser.runtime.sendMessage({ what }))) {
+        if (!event.isTrusted || !event.persisted) {
+          return;
+        }
+        const isHandedOver = await browser.runtime
+          .sendMessage({ what: "is-handed-over" })
+          .catch(() => false);
+        if (!isHandedOver) {
           end.abort();
+        } else if (!signal.aborted) {
+          [window, ...placesIn(document)]
+            .filter((place) => place.document)
+            .forEach(wrapIn);
         }
       },
       heard,
@@ -2154,7 +2236,7 @@ globalThis.tabctlPage ??= (() => {
         return {
           error:
             "the link opens a new tab, which would not be handed over; in " +
-            `this tab: tabctl page go '${address}'`,
+            `this tab: tabctl page go '${address.replaceAll("'", "%27")}'`,
         };
       }
       if (!allowed.includes(new URL(address).origin)) {
@@ -2314,7 +2396,10 @@ globalThis.tabctlPage ??= (() => {
           "ignore scripted typing, and then the user has to type it",
       };
     }
-    const reads = rich || element.value === wanted ? null : element.value;
+    const reads =
+      rich || element.value === wanted
+        ? null
+        : cut(plain(element.value), NAME_LIMIT);
     return { done, reads, ...outcome, changed: true };
   }
 
@@ -2441,15 +2526,25 @@ globalThis.tabctlPage ??= (() => {
     }
   }
 
+  // What a field held when the user was asked about Enter in it.
+  const asked = new WeakMap();
+
   async function pressKey(element, { key, allowed, approved }) {
     if (!Object.hasOwn(KEYS, key)) {
       return { error: `no such key: ${key}` };
     }
     const typed = isTypedIn(element) && !isSecret(element);
     const text = typed ? squash(element.value ?? element.innerText) : "";
+    const shown = plain(text);
+    const rest =
+      shown.length > NAME_LIMIT
+        ? ` (${shown.length} characters, ending in "${shown.slice(-SAID_LIMIT)}")`
+        : "";
     const said =
       `press ${key} in ${describe(element)}` +
-      (key === "Enter" && text ? `, which holds "${cut(plain(text), NAME_LIMIT)}"` : "");
+      (key === "Enter" && text
+        ? `, which holds "${cut(shown, NAME_LIMIT)}"${rest}`
+        : "");
     let form = null;
     if (key === "Enter") {
       // Elsewhere Enter is a click by another name, and may reach a field's
@@ -2466,7 +2561,10 @@ globalThis.tabctlPage ??= (() => {
         return verdict;
       }
       const { clause, why } = verdict;
-      if (why && approved !== said + clause) {
+      // The panel shows a long text only in part.
+      const isSame = approved === said + clause && asked.get(element) === text;
+      if (why && !isSame) {
+        asked.set(element, text);
         return { held: said + clause, why };
       }
       form = verdict.form;
