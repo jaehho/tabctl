@@ -77,6 +77,8 @@ def send_request(
             f"Firefox is not connected (no host at {path}): is it "
             "running, with the tabctl extension installed?"
         ) from None
+    except (BrokenPipeError, ConnectionResetError):
+        raise TabctlError("the host closed the connection") from None
     except TimeoutError:
         raise TabctlError(f"no answer within {timeout:g} s") from None
     if not reply_line:

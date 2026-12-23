@@ -8,6 +8,7 @@ only through clean_text and between the two lines of fence_text.
 
 import argparse
 import json
+import os
 import re
 import secrets
 import sys
@@ -192,8 +193,23 @@ def run_page(args: argparse.Namespace, ask: Ask) -> int:
             if "Firefox has not loaded this tab" not in str(error):
                 raise
         tab = {"tabId": request["tabId"]}
-        poll(ask, tab, lambda now: not now["loading"], timeout=WAIT_S)
-        return ask(command, request)
+        state = poll(
+            ask,
+            tab,
+            lambda now: now["asksLogin"] or not now["loading"],
+            timeout=WAIT_S,
+        )
+        if state["asksLogin"]:
+            raise TabctlError(f"the tab is not loaded: {ASKS_LOGIN}")
+        try:
+            return ask(command, request)
+        except TabctlError:
+            if state.get("timedOut"):
+                raise TabctlError(
+                    "Firefox had not loaded this tab yet, and is still "
+                    f"loading it after {WAIT_S:g} s"
+                ) from None
+            raise
 
     try:
         return COMMANDS[args.action](args, ask_loaded)
@@ -476,7 +492,8 @@ def poll(
         # page is held up while it is read, so it is read less often.
         time.sleep(max(POLL_S, min(3 * took, SLOW_POLL_S)))
         asked = time.monotonic()
-        now = ask("page-check", request)
+        # The record tells one command's looks from another's by `by`.
+        now = ask("page-check", {**request, "by": os.getpid()})
         took = time.monotonic() - asked
         if done(now):
             return now

@@ -136,7 +136,7 @@ What it does not do:
 
 #### What does not work
 
-Clicks and typing are ordinary scripted events, which a site can tell from yours and may ignore; `tabctl` says when nothing on the page changed. Files cannot be uploaded yet. Frames from other sites are not read. A question that a page asks in a dialog of Firefox's own (`confirm`) is yours to answer, and holds up what agents can do in that tab. A page that you have worked in and that asks before it is left stays as it is, and so does one whose server wants a login in such a dialog, since those would switch you to that tab. More is in [#9](https://github.com/jaehho/tabctl/issues/9).
+Clicks and typing are ordinary scripted events, which a site can tell from yours and may ignore; `tabctl` says when nothing on the page changed. Files cannot be uploaded yet. A tab that Firefox has not loaded since it started is loaded when an agent first works in it. Frames from other sites are not read. A question that a page asks in a dialog of Firefox's own (`confirm`) is yours to answer, and holds up what agents can do in that tab. A page that you have worked in and that asks before it is left stays as it is, and so does one whose server wants a login in such a dialog, since those would switch you to that tab. More is in [#9](https://github.com/jaehho/tabctl/issues/9).
 
 ## How it works
 

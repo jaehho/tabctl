@@ -214,11 +214,12 @@ async function writeFirst(request, entry) {
 // the action does there as far as can be told, and whether what is typed there
 // may be written down.
 async function describeRequest(command, args) {
-  const { tabId = null, url, kind, key, ref, text, option, user, to } = args;
+  const { tabId = null, url, kind, key, ref, text, option, user, to, by } = args;
   const record = {
     at: Date.now(),
     command: command === "act" ? String(kind) : command,
     tabId,
+    by,
     to: url ?? to,
     key: key ?? option ?? user,
     text: kind === "type" ? null : text,
@@ -253,14 +254,15 @@ const toEntry = ({ command, tabId, address, to, element, key, text }) =>
     text: clean(text, TYPED_LIMIT),
   });
 
-// The last look of each wait that goes on, {at, writtenAt}, by what it is at.
+// The last look of each command that waits, {at, writtenAt}, by the command's
+// process and what it looks at.
 const looks = new Map();
 
-function isSameLook(command, { tabId, address, text, at }) {
+function isSameLook(command, { tabId, address, by, at }) {
   if (command !== "check") {
     return false;
   }
-  const what = JSON.stringify([tabId, address, text]);
+  const what = JSON.stringify([tabId, address, by]);
   for (const [other, look] of looks) {
     if (at - look.at >= LOOK_GAP_MS) {
       looks.delete(other);
@@ -581,6 +583,7 @@ async function checkPage({ tabId, text = null }, record) {
     return state;
   }
   if (tab.discarded) {
+    Object.assign(entry, { actedAt: Date.now(), asksLogin: false });
     await browser.tabs.reload(tabId);
     return { ...state, loading: true };
   }
