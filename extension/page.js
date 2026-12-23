@@ -1068,6 +1068,7 @@ globalThis.tabctlPage ??= (() => {
     }
     // What is really pressed may be something inside the element.
     const pressed = pressedIn(reached);
+    const outcome = clickOutcome(element, reached);
     const nameFor = (e) => nameOf(e) || contentName(e);
     const inner =
       pressed &&
@@ -1077,10 +1078,6 @@ globalThis.tabctlPage ??= (() => {
     const done =
       `clicked ${describe(element)}` +
       (inner ? `, on its ${describe(pressed)}` : "");
-    const noted = {
-      element: describe(pressed ?? element),
-      around: around(pressed ?? element),
-    };
     const submitter = reached.find(isSubmitter);
     // Firefox opens no new tab for a scripted click, so agents.js does.
     if (
@@ -1088,24 +1085,74 @@ globalThis.tabctlPage ??= (() => {
       /^https?:/.test(address) &&
       !staysInTab(link, link.getAttribute("target"))
     ) {
-      return { ...noted, effect: "follow", to: address, opens: address, done };
+      return { ...outcome, effect: "follow", to: address, opens: address, done };
     }
     if (submitter) {
       const missing = missingIn(submitter);
       if (missing) {
         return missing;
       }
+    }
+    const asks = outcome.effect === "press" ? null : asksToStay();
+    if (asks) {
+      return { error: asks };
+    }
+    if (submitter) {
       keepInTab(submitter.form, submitter);
     }
     const role = roleOf(element);
-    const effect = submitter ? "submit" : leadsAway(link, address) ? "follow" : "press";
-    const to = submitter ? goalOf(submitter.form, submitter) : address;
     const changed = await watching(element, () => press(point));
     const now = ["checkbox", "radio", "switch"].includes(role)
       ? `, now ${statesOf(element, role)[0]}`
       : "";
-    return { ...noted, effect, to, done: done + now, changed };
+    return { ...outcome, done: done + now, changed };
   }
+
+  // What a click on what is in `reached` does, as far as the markup tells.
+  function clickOutcome(element, reached) {
+    const pressed = pressedIn(reached) ?? element;
+    const submitter = reached.find(isSubmitter);
+    const link = reached.find((e) => e.matches(":any-link"));
+    const address = link ? addressOf(link) : null;
+    return {
+      element: describe(pressed),
+      around: around(pressed),
+      effect: submitter ? "submit" : leadsAway(link, address) ? "follow" : "press",
+      to: submitter ? goalOf(submitter.form, submitter) : address,
+    };
+  }
+
+  // What a key does in element.
+  function keyOutcome(element, key) {
+    const form = key === "Enter" && element.localName === "input" && element.form;
+    return {
+      element: describe(element),
+      effect: form ? "submit" : key === "Enter" ? "press" : "key",
+      to: form ? goalOf(form, defaultButton(form)) : null,
+    };
+  }
+
+  // Why the page is not to be left, or null. Where the user has clicked or
+  // typed, a page may have Firefox ask whether to leave it, in a dialog that
+  // brings its tab forward and takes the next key the user presses. This asks
+  // the page as Firefox would.
+  function asksToStay() {
+    if (!navigator.userActivation?.hasBeenActive) {
+      return null;
+    }
+    const event = document.createEvent("BeforeUnloadEvent");
+    event.initEvent("beforeunload", false, true);
+    window.dispatchEvent(event);
+    return event.defaultPrevented || event.returnValue !== ""
+      ? "the user has worked in this page, and it would ask them before it is " +
+          "left, since it may hold something unsaved"
+      : null;
+  }
+
+  const readyToLeave = () => ({
+    isUserAtWork: navigator.userActivation?.isActive === true,
+    asks: asksToStay(),
+  });
 
   // Whether a link only opens another page, as far as its markup tells.
   function leadsAway(link, address) {
@@ -1372,15 +1419,17 @@ globalThis.tabctlPage ??= (() => {
       const form = element.localName === "input" ? element.form : null;
       if (form) {
         const button = defaultButton(form);
+        const asks = asksToStay();
+        if (asks) {
+          return { error: asks };
+        }
         keepInTab(form, button);
       }
     }
     const done = `pressed ${key} in ${describe(element)}`;
-    const form = key === "Enter" && element.localName === "input" && element.form;
-    const effect = form ? "submit" : key === "Enter" ? "press" : "key";
-    const to = form ? goalOf(form, defaultButton(form)) : null;
+    const outcome = keyOutcome(element, key);
     const changed = await watching(element, () => pressOn(element, key));
-    return { effect, to, done, changed };
+    return { ...outcome, done, changed };
   }
 
   function pressOn(element, key) {
@@ -1508,7 +1557,11 @@ globalThis.tabctlPage ??= (() => {
     if (users.length === 1) {
       return { user: users[0], password: null, codes: null, form: users[0].form };
     }
-    return { error: "no login form is on show in this page" };
+    return {
+      error:
+        "no login form is on show in this page. If it asks for the user name " +
+        "first, type that, go on to its next step and run this again",
+    };
   }
 
   const SIGN_IN =
@@ -1613,12 +1666,24 @@ globalThis.tabctlPage ??= (() => {
     return { sent: true, changed };
   }
 
-  // What an element is, and whether what is typed there may be written down.
-  function look({ ref }) {
-    const element = resolve(ref);
-    return element
-      ? { element: describe(element), isPrivate: isPrivate(element) }
-      : { error: `no element ${ref} on the page now: read the page again` };
+  // What an action is about to do: the element it is for, whether what is typed
+  // there may be written down, and what comes of it.
+  function look({ ref, kind, key }) {
+    const element = ref ? resolve(ref) : focused();
+    if (!element) {
+      return { error: `no element ${ref} on the page now: read the page again` };
+    }
+    const outcome = {
+      click: () => clickOutcome(element, reachedFrom(element)),
+      press: () => keyOutcome(element, key),
+      type: () => ({ effect: "type" }),
+      select: () => ({ effect: "choose" }),
+    }[kind]?.();
+    return {
+      element: describe(element),
+      isPrivate: isPrivate(element),
+      ...outcome,
+    };
   }
 
   const ACTIONS = {
@@ -1633,7 +1698,11 @@ globalThis.tabctlPage ??= (() => {
   async function act({ kind, ref, ...request }) {
     // One at a time, so that what follows an action is that action's.
     if (acting) {
-      return { error: "another action is still running in this tab" };
+      return {
+        error:
+          "the last action in this tab has not ended: the page may be busy, or " +
+          "show a dialog that only the user can answer",
+      };
     }
     if (navigator.userActivation?.isActive) {
       return { error: "the user is at work in this page: try again shortly" };
@@ -1682,6 +1751,7 @@ globalThis.tabctlPage ??= (() => {
   return {
     read: numbered(read),
     look: numbered(look),
+    readyToLeave: numbered(readyToLeave),
     act: numbered(act),
     seekLogin: numbered(seekLogin),
     fillLogin: numbered(fillLogin),

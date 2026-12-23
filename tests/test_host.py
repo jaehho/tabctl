@@ -119,6 +119,23 @@ class Host(unittest.TestCase):
             self.assertIn("error", host.hear())
         self.assertEqual(len(read_log(self.log)), 2)
 
+    def test_an_extension_from_before_agents_is_named(self):
+        host = self.start_host()
+        read_frame(host.stdout)
+        with self.assertRaisesRegex(TabctlError, "extension in Firefox is"):
+            send_request(self.sock, "page-list", {})
+
+    def test_a_long_text_reaches_the_extension(self):
+        host = self.start_host()
+        host.hear()
+        with ThreadPoolExecutor() as pool:
+            args = {"text": "x" * 200_000}
+            asked = pool.submit(send_request, self.sock, "page-act", args)
+            request = host.hear()
+            self.assertEqual(request["args"], args)
+            host.say({"id": request["id"], "ok": True, "result": 1, "log": {}})
+            self.assertEqual(asked.result(), 1)
+
     def test_says_when_an_entry_cannot_be_written(self):
         self.log.unlink()
         host = self.start_host()

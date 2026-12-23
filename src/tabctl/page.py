@@ -33,6 +33,9 @@ SCROLLS = ("up", "down", "top", "bottom", "here")
 # Claude Code cuts a command's output at 30,000 characters.
 READ_LIMIT = 20_000
 WAIT_S = 15.0
+# Firefox takes a message of 1 MiB, in which a character may take more
+# than one byte.
+TYPED_LIMIT = 200_000
 USER_WAIT_S = 12
 POLL_S = 0.5
 SLOW_POLL_S = 2
@@ -101,7 +104,9 @@ def add_page_parser(sub) -> None:
 
     type_ = add("type", "put text in a field, in place of what it holds")
     type_.add_argument("ref", metavar="REF")
-    type_.add_argument("text")
+    type_.add_argument(
+        "text", help="after -- if it starts with a dash: type e7 -- -5"
+    )
     type_.add_argument(
         "--append", action="store_true", help="after what it holds"
     )
@@ -367,6 +372,8 @@ def act_on_page(args: argparse.Namespace, ask: Ask, **request) -> int:
 
 
 def type_text(args: argparse.Namespace, ask: Ask) -> int:
+    if len(args.text) > TYPED_LIMIT:
+        raise ValueError(f"at most {TYPED_LIMIT} characters at a time")
     typed = {"ref": args.ref, "text": args.text, "append": args.append}
     if not args.enter:
         return act_on_page(args, ask, **typed)
@@ -388,14 +395,18 @@ def go_to(args: argparse.Namespace, ask: Ask) -> int:
     before = act(ask, {"tabId": args.tab, "url": args.url}, "page-go")
     # A new tab is at about:blank until its page arrives.
     is_new = before.get("opened", False)
-    state = poll(
-        ask,
-        {"tabId": before["tabId"]},
-        lambda now: (
-            not now["loading"] and not (is_new and now["url"] == "about:blank")
-        ),
-        timeout=WAIT_S,
-    )
+    tab_id = before["tabId"]
+
+    def done_loading(now: dict) -> bool:
+        is_blank = is_new and now["url"] == "about:blank"
+        return now["asksLogin"] or not (now["loading"] or is_blank)
+
+    state = poll(ask, {"tabId": tab_id}, done_loading, timeout=WAIT_S)
+    if state["asksLogin"]:
+        raise TabctlError(
+            f"not loaded in tab {tab_id}: the server wants a login in a "
+            "dialog of Firefox's own, which only the user can fill in"
+        )
     if state.get("timedOut"):
         done = f"asked for, and still loading after {WAIT_S:g} s"
     elif not is_new and state["url"] == before["from"] != before["asked"]:
@@ -404,6 +415,8 @@ def go_to(args: argparse.Namespace, ask: Ask) -> int:
             "a download or an address that leads back, or Firefox may be "
             "asking the user whether to leave the page"
         )
+    elif state.get("problem"):
+        done = f"loaded, but it cannot be read: {state['problem']}"
     else:
         done = "loaded"
     result = {"done": done, **state, "opened": is_new, "changed": True}
@@ -454,6 +467,10 @@ def wait_for_page(args: argparse.Namespace, ask: Ask) -> int:
 
     request = {"tabId": args.tab, "text": args.text or args.gone}
     state = poll(ask, request, done, timeout=args.timeout)
+    is_plain = args.url is args.text is args.gone is None
+    if state.get("timedOut") and is_plain and state.get("changed"):
+        place = f"changed, and still changing, {describe_place(state)}"
+        return report(args, state, place)
     if state.get("timedOut"):
         raise TabctlError(
             f"not within {args.timeout:g} s; the tab is "

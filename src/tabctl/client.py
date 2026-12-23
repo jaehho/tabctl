@@ -9,6 +9,8 @@ from collections.abc import Mapping
 from pathlib import Path
 
 REQUEST_TIMEOUT_S = 6.0
+# Above the host's PAGE_TIMEOUT_S.
+PAGE_REQUEST_TIMEOUT_S = 16.0
 SESSION_VARIABLE = "CLAUDE_CODE_SESSION_ID"
 INSTANCE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -62,6 +64,7 @@ def send_request(
     request = {"cmd": command, "args": args}
     if command.startswith("page-"):
         request["caller"] = tell_caller(os.environ)
+        timeout = max(timeout, PAGE_REQUEST_TIMEOUT_S)
     line = json.dumps(request).encode() + b"\n"
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:

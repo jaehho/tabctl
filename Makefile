@@ -23,7 +23,7 @@ test:            ## rules, the host's protocol and the launcher, on scratch sock
 check-firefox:   ## end to end in a headless Firefox with a scratch profile and HOME (~40 s)
 	scripts/check-firefox
 
-check-page:      ## `tabctl page` end to end, the same way (~2 min)
+check-page:      ## `tabctl page` end to end, the same way (~3 min)
 	scripts/check-page
 
 lint:            ## ruff

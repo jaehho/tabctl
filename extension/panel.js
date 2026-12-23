@@ -27,25 +27,29 @@ const timeOf = (at) =>
 
 // What changed something. All else shrinks to a line.
 const TOLD = new Set(["submit", "press", "login"]);
-const isTold = ({ result, effect }) => result === "done" && TOLD.has(effect);
+const isTold = ({ result, effect }) =>
+  result === "unclear" || (result === "done" && TOLD.has(effect));
 
 function sayEntry({ command, result, effect, element, around, to, said, address }) {
-  if (result !== "done") {
+  if (result === "failed") {
     return `failed: ${said}`;
   }
-  return {
-    login: said,
+  const done = {
+    login: result === "done" ? said : `logged in`,
     submit: `sent a form by ${element}${around} to ${to}`,
     press: element ? `pressed ${element}${around}` : said,
     open: `opened ${to}`,
     follow: `followed ${element} to ${to}`,
-  }[effect] ?? (said || `${command}: ${address}`);
+  }[effect];
+  return result === "unclear"
+    ? `perhaps ${done ?? `${command} ${element ?? ""}`}: the page did not say`
+    : (done ?? (said || `${command}: ${address}`));
 }
 
 function describeEntry(entry) {
   const item = make("li", "");
   item.append(
-    make("small", `${timeOf(entry.at)}  tab ${entry.tabId ?? "?"}  ${entry.site}`),
+    make("small", `${timeOf(entry.at)}  ${entry.site}`),
     make("p", sayEntry(entry), "what"),
   );
   return item;

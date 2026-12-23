@@ -60,6 +60,7 @@ class ScratchHost(subprocess.Popen):
         message = read_frame(self.stdout)
         if "hello" in message:
             self.key = bytes.fromhex(message["key"])
+            self.say({"event": "hello"})
         if "sealed" not in message:
             return message
         n, body = message["n"], message["sealed"]

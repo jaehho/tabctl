@@ -38,6 +38,11 @@ from tabctl.vault import Vault, close_memory
 LENGTH = struct.Struct("=I")
 PEER = struct.Struct("=iII")  # process, user and group (unix(7))
 REPLY_TIMEOUT_S = 4.0
+# More than the extension takes at most: to look, to have the entry
+# written, and to act or read (agents.js).
+PAGE_TIMEOUT_S = 14.0
+# What Firefox takes in one message from a host.
+REQUEST_LIMIT = 1024 * 1024
 PAGE_PREFIX = "page-"
 
 
@@ -71,6 +76,8 @@ class Relay:
         self._send = send
         self._ids = itertools.count(1)
         self._waiting: dict[int, tuple[str, asyncio.Future]] = {}
+        # Whether the extension knows of `tabctl page`.
+        self.is_signed = False
 
     def tell(self, message: dict) -> None:
         """Send what wants no reply."""
@@ -164,20 +171,26 @@ async def answer_request(
         caller = describe_caller(request.get("caller"), pid)
     except (AttributeError, ValueError, KeyError, TypeError) as error:
         return {"ok": False, "error": f"bad request: {error!r}"}
+    if is_page and not relay.is_signed:
+        error = "the tabctl extension in Firefox is older than `tabctl page`"
+        return {"ok": False, "error": error}
     request_id = relay.take_id()
     if is_page:
+        timeout = max(timeout, PAGE_TIMEOUT_S)
         log.expect(request_id, caller)
+    result = "failed"
     try:
         reply = await relay.ask(
             command, args, timeout=timeout, request_id=request_id
         )
     except TimeoutError:
+        result = "unclear"
         error = f"Firefox did not answer within {timeout:g} s"
         reply = {"ok": False, "error": error}
     except OSError as error:
         reply = {"ok": False, "error": f"cannot reach Firefox: {error}"}
     if is_page:
-        unsaid = {"result": "failed", "said": reply.get("error")}
+        unsaid = {"result": result, "said": reply.get("error")}
         try:
             log.end(request_id, reply.pop("log", unsaid))
         except LogError as error:
@@ -281,6 +294,7 @@ def heed_signed(
     send: Callable[[dict], None],
 ) -> None:
     """Act on what the extension has signed."""
+    relay.is_signed = True
     event = message.get("event")
     if event == "log":
         request_id = message.get("request")
@@ -300,7 +314,7 @@ def heed_signed(
         vault.heed(message)
     elif event == "login":
         vault.heed(message)
-    else:
+    elif event is None:
         relay.settle(message, is_signed=True)
 
 
@@ -351,7 +365,9 @@ async def run_host(
             else:
                 relay.settle(message)
 
-    server = await asyncio.start_unix_server(serve, sock=claim_socket(path))
+    server = await asyncio.start_unix_server(
+        serve, sock=claim_socket(path), limit=REQUEST_LIMIT
+    )
     stop = asyncio.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(signum, stop.set)

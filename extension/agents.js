@@ -7,17 +7,24 @@
 // Asked for when the user first switches agents on.
 const ACCESS = {
   origins: ["http://*/*", "https://*/*"],
+  // For turnAway; Firefox asks nothing about these two.
+  permissions: ["webRequest", "webRequestBlocking"],
   data_collection: ["websiteContent"],
 };
 
-// Below the host's REPLY_TIMEOUT_S (4 s, src/tabctl/host.py), so a page
-// that does not answer is reported as such.
+// All that one command may wait for stays below the host's PAGE_TIMEOUT_S
+// (src/tabctl/host.py), so a page that does not answer is reported as such.
 const PAGE_TIMEOUT_MS = 3000;
+// A page of many thousand rows takes seconds to read.
+const READ_TIMEOUT_MS = 8000;
 const VAULT_TIMEOUT_MS = 1000;
 // By when the host says that it has begun to read the logins.
 const VAULT_ACK_MS = 3000;
-// Longer than an action watches the page for a change (page.js, NOTICE_MS).
-const LEAVE_GRACE_MS = 1000;
+// How often to look whether the tab still shows the page that was asked.
+const LEFT_LOOK_MS = 250;
+// How long after an agent's doing in a tab a login that Firefox itself would
+// ask for is put down to the agent.
+const AGENTS_LOAD_MS = 20000;
 // How long a click on "Switch on" waits for the one in Firefox's prompt.
 const SWITCH_MS = 60000;
 // How long the button shows that an agent has just acted.
@@ -39,7 +46,9 @@ let switchedAt = 0;
 //   shown: the last such number, and shownAs what it stands for,
 //   login: {origin, user} of the login last filled in here, for a site that
 //     asks for the password or a code on a page of its own,
-//   acting: whether an action is running }
+//   acting: whether an action is running,
+//   actedAt: when an agent last did something there,
+//   asksLogin: whether a page was then not loaded since it wants a login }
 const worked = new Map();
 
 // What agents did, oldest first, as `recorded` writes it down.
@@ -74,6 +83,11 @@ async function switchOn() {
       };
     }
   }, VAULT_ACK_MS);
+  browser.webRequest.onAuthRequired.addListener(
+    turnAway,
+    { urls: ["<all_urls>"] },
+    ["blocking"],
+  );
   showState();
 }
 
@@ -82,9 +96,22 @@ function switchOff() {
   switchedAt = 0;
   worked.clear();
   filled.length = 0;
+  browser.webRequest?.onAuthRequired.removeListener(turnAway);
   vault = { state: "off" };
   tellHost({ event: "agents", on: false }, { isSigned: true });
   showState();
+}
+
+// Firefox asks for the login of an HTTP server or proxy in a dialog that
+// brings its tab forward, so the user's typing would go into it. What an agent
+// has asked for is not loaded then.
+function turnAway({ tabId, type }) {
+  const entry = worked.get(tabId);
+  if (!entry || Date.now() - entry.actedAt > AGENTS_LOAD_MS) {
+    return {};
+  }
+  entry.asksLogin ||= type === "main_frame";
+  return { cancel: true };
 }
 
 // Firefox's prompt closes the panel, so what a click there began is
@@ -183,8 +210,9 @@ async function writeFirst(request, entry) {
   logProblem = answer.error ?? null;
 }
 
-// What a command asks for. A look at the page tells the element's name, and
-// whether what is typed there may be written down.
+// What a command asks for. A look at the page tells the element's name, what
+// the action does there as far as can be told, and whether what is typed there
+// may be written down.
 async function describeRequest(command, args) {
   const { tabId = null, url, kind, key, ref, text, option, user, to } = args;
   const record = {
@@ -200,10 +228,9 @@ async function describeRequest(command, args) {
   }
   try {
     const opened = await enterTab(tabId, record);
-    if (ref) {
-      const { result } = await callPage(opened, "look", { ref });
-      record.element = result?.element;
-      record.isPrivate = result?.isPrivate;
+    if (ref || kind === "press") {
+      const { result } = await callPage(opened, "look", { ref, kind, key });
+      Object.assign(record, compact(result ?? {}));
     }
   } catch (error) {
     // The handler meets the same problem, and reports it.
@@ -262,7 +289,7 @@ async function recorded(request, command, handler, args) {
   } catch (error) {
     const message = String(error.message ?? error);
     answer = { error: message };
-    record.result = "failed";
+    record.result = error.isUnclear ? "unclear" : "failed";
     record.said = message;
     record.element ??= error.element;
   }
@@ -366,6 +393,8 @@ function entryOf(tabId) {
       shownAs: null,
       login: null,
       acting: false,
+      actedAt: 0,
+      asksLogin: false,
     });
   }
   return worked.get(tabId);
@@ -398,6 +427,7 @@ async function stateOf(tabId) {
     ...tellTab(tab),
     loading: tab.status === "loading",
     access: webOriginOf(tab.url) !== null,
+    asksLogin: worked.get(tabId)?.asksLogin ?? false,
   };
 }
 
@@ -408,25 +438,29 @@ async function callPage({ tab, entry, origin }, name, args = {}, document = null
   if (origin === null) {
     throw new Error(`the tab shows ${tab.url}, which tabctl cannot enter`);
   }
-  const target = { tabId: tab.id, ...(document && { documentIds: [document] }) };
   const run = async () => {
-    await browser.scripting
-      .executeScript({ target, files: ["page.js"], injectImmediately: true })
+    const [{ documentId }] = await browser.scripting
+      .executeScript({
+        target: { tabId: tab.id, ...(document && { documentIds: [document] }) },
+        files: ["page.js"],
+        injectImmediately: true,
+      })
       .catch((error) => {
         // The access to all sites was given with the switch.
         const isClosed = /Missing host permission/.test(error.message);
         throw isClosed
           ? new Error(
-              "Firefox lets no extension into this kind of page (a PDF, " +
-                "JSON, an error page or one of Mozilla's own)",
+              "Firefox shows something there that no extension can read: an " +
+                "error page, as when the site did not answer, a PDF, JSON or " +
+                "a page of Mozilla's own",
             )
           : error;
       });
     requireOn();
     // A page that is unloaded meanwhile makes this fail.
-    const [done] = await browser.scripting
+    const call = browser.scripting
       .executeScript({
-        target,
+        target: { tabId: tab.id, documentIds: [documentId] },
         injectImmediately: true,
         args: [origin, name, { ...args, nextRef: entry.nextRef }],
         // The tab may have gone to another site meanwhile.
@@ -435,10 +469,11 @@ async function callPage({ tab, entry, origin }, name, args = {}, document = null
             ? tabctlPage[call](given)
             : { error: "the page has just changed: read it again" },
       })
-      .catch(() => [null]);
-    return done;
+      .then(([done]) => done)
+      .catch(() => null);
+    return unlessLeft(tab.id, documentId, call);
   };
-  const done = await unlessLeft(tab.id, withTimeout(run(), name));
+  const done = await withTimeout(run(), name);
   const result = withoutSecrets(done?.result ?? null, tab.url);
   if (result?.error) {
     const { error, element } = result;
@@ -450,46 +485,41 @@ async function callPage({ tab, entry, origin }, name, args = {}, document = null
   return { result, documentId: done?.documentId ?? null };
 }
 
-// call's result, or null when the tab loads another page before there is
-// one: Firefox may keep the page it left, frozen, and then the call never
-// ends. A load within the page (a #fragment) does not end it, hence the
-// grace.
-function unlessLeft(tabId, call) {
-  let onUpdated;
-  let timer;
-  const left = new Promise((resolve) => {
-    onUpdated = (id, { status }) => {
-      if (id === tabId && status === "loading") {
-        timer ??= setTimeout(resolve, LEAVE_GRACE_MS, null);
+// call's result, or null once the tab shows another page than the one asked:
+// Firefox may keep the page it left, frozen, and then the call never ends.
+function unlessLeft(tabId, documentId, call) {
+  let isOver = false;
+  const left = async () => {
+    while (!isOver) {
+      await new Promise((resolve) => setTimeout(resolve, LEFT_LOOK_MS));
+      const [shown] = await browser.scripting
+        .executeScript({ target: { tabId }, injectImmediately: true, func: () => {} })
+        .catch(() => [null]);
+      if (shown?.documentId !== documentId) {
+        return null;
       }
-    };
-    browser.tabs.onUpdated.addListener(onUpdated, {
-      tabId,
-      properties: ["status"],
-    });
-  });
-  return Promise.race([call, left]).finally(() => {
-    clearTimeout(timer);
-    browser.tabs.onUpdated.removeListener(onUpdated);
+    }
+    return null;
+  };
+  return Promise.race([call, left()]).finally(() => {
+    isOver = true;
   });
 }
 
 function withTimeout(promise, name) {
+  const isAct = ["act", "fillLogin"].includes(name);
   let timer;
   const late = new Promise((_, reject) => {
+    const error = new Error(
+      "the page did not answer: it may be busy, or show a dialog that only " +
+        "the user can answer" +
+        (isAct
+          ? ". The action may have been done: read the page before trying again"
+          : ""),
+    );
     timer = setTimeout(
-      () =>
-        reject(
-          new Error(
-            "the page did not answer: it may be busy, or show a dialog that " +
-              "only the user can answer" +
-              (["act", "fillLogin"].includes(name)
-                ? ". The action may have been done: read the page before " +
-                  "trying again"
-                : ""),
-          ),
-        ),
-      PAGE_TIMEOUT_MS,
+      () => reject(Object.assign(error, { isUnclear: isAct })),
+      name === "read" ? READ_TIMEOUT_MS : PAGE_TIMEOUT_MS,
     );
   });
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
@@ -559,7 +589,7 @@ async function alone({ entry }, task) {
   if (entry.acting) {
     throw new Error("another action is still running in this tab");
   }
-  entry.acting = true;
+  Object.assign(entry, { acting: true, actedAt: Date.now(), asksLogin: false });
   try {
     return await task();
   } finally {
@@ -575,12 +605,11 @@ async function actOnPage({ tabId, ...request }, record) {
     // Only a page that was unloaded gives no result, so the act was done.
     const done = `did: ${kind} ${key || ref}, and the tab left the page`;
     const { opens, element, around, effect, to, ...told } = result ?? {
-      effect: "press",
       done,
       changed: true,
     };
-    Object.assign(record, { around, effect, to, said: told.done });
-    record.element = element ?? record.element;
+    Object.assign(record, compact({ element, around, effect, to }));
+    record.said = told.done;
     if (opens) {
       const made = await openInTab(opens, opened.tab);
       return { ...told, changed: true, ...made };
@@ -597,6 +626,7 @@ async function openInTab(url, opener = null) {
     ...(opener && { openerTabId: opener.id }),
   });
   rememberOpening(tab, url); // background.js
+  entryOf(tab.id).actedAt = Date.now();
   return { ...(await stateOf(tab.id)), opened: true, from: tab.url, asked: url };
 }
 
@@ -614,15 +644,12 @@ async function goTo({ tabId = null, url }, record) {
   }
   const opened = await enterTab(tabId, record);
   return alone(opened, async () => {
-    const [{ result: isUserAtWork } = {}] = await browser.scripting
-      .executeScript({
-        target: { tabId },
-        injectImmediately: true,
-        func: () => navigator.userActivation?.isActive === true,
-      })
-      .catch(() => []);
-    if (isUserAtWork) {
+    const { result } = await callPage(opened, "readyToLeave").catch(() => ({}));
+    if (result?.isUserAtWork) {
       throw new Error("the user is at work in this page: try again shortly");
+    }
+    if (result?.asks) {
+      throw new Error(`${result.asks}. Without --tab it opens in a new tab`);
     }
     requireOn();
     await browser.tabs.update(tabId, { url: href });

@@ -221,7 +221,29 @@ MAIL_PAGES = {
 <input name="otp" aria-label="Your code"><button>Verify</button></form>""",
 }
 
+# A page that asks before it is left, once the user has worked in it.
+DRAFT_PAGE = """<!doctype html><title>Draft</title>
+<textarea aria-label="Draft" style="width: 500px; height: 400px"></textarea>
+<a href="/second">Away</a><form action="/second"><button>Save</button></form>
+<script>addEventListener("beforeunload", (e) => e.preventDefault())</script>
+"""
+
+# Actions whose page takes its time, or is replaced.
+SLOW_PAGE = """<!doctype html><title>Slow</title>
+<a href="/slow?3">Slow link</a>
+<form action="/sent" method="post"><button>Order now</button></form>
+<select aria-label="Sort by" onchange="location = '/second'"><option>Name
+<option>Price</select>
+<button onclick="fetch('/mailed'); alert('Sent')">Send mail</button>
+<p id="n"></p><script>if (location.search === "?busy") {
+setInterval(() => { n.textContent = Math.random() }, 100) }</script>"""
+
 PAGES = {
+    "known-example.com/draft": DRAFT_PAGE,
+    "known-example.com/slowly": SLOW_PAGE,
+    "known-example.com/rows": "<!doctype html><title>Rows</title><table>"
+    + "".join(f"<tr><td>row {n}<td>{n * 7}</tr>" for n in range(12_000))
+    + "</table>",
     "known-example.com/form": FORM_PAGE,
     "known-example.com/ways": WAYS_PAGE,
     "known-example.com/hidden": HIDDEN_PAGE,
@@ -288,7 +310,10 @@ class Site(http.server.BaseHTTPRequestHandler):
                 f"{self.command} {host}{url.path}{query} {data}".strip()
             )
         if url.path == "/slow":
-            time.sleep(1)
+            time.sleep(int(url.query or 1))
+        if url.path == "/cut":
+            self.close_connection = True
+            return
         default = (
             STRANGE_PAGE
             if host.startswith("strange")
@@ -299,7 +324,11 @@ class Site(http.server.BaseHTTPRequestHandler):
             given = parse_qs(data or url.query)
             page = page.replace("{pw}", escape(given.get("pw", [""])[0]))
         body = page.encode(errors="replace")
-        self.send_response(200 if is_ours else 502)
+        self.send_response(
+            502 if not is_ours else 401 if url.path == "/basic" else 200
+        )
+        if url.path == "/basic":
+            self.send_header("WWW-Authenticate", 'Basic realm="x"')
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
@@ -787,6 +816,84 @@ def check_waiting(env: dict, browser: Browser) -> None:
     print("ok: nothing waits for the user, and an agent waits for his work")
 
 
+def check_apart(env: dict, browser: Browser) -> None:
+    """Agents work in the background, the user in another tab."""
+
+    def shown() -> str:
+        return browser.run("return gBrowser.currentURI.spec")
+
+    his = f"{KNOWN}/second"
+    done = base.tabctl(env, "open", f"{KNOWN}/draft", "--new", "--json")
+    draft = done["tab"]["id"]
+    page(env, "wait", "--text", "Away", "--tab", draft)
+    browser.click_in_page(100, 100)
+    browser.press_keys_held("x")
+    base.tabctl(env, "open", his, "--new")
+    # While he has just typed there, an agent waits.
+    time.sleep(5)
+    text = page(env, "read", "--tab", draft)
+    for args in (
+        ("go", f"{KNOWN}/form"),
+        ("click", ref_of(text, "Away")),
+        ("click", ref_of(text, "Save")),
+    ):
+        said = page(env, *args, "--tab", draft, status=1)
+        assert "something unsaved" in said, said
+    assert shown() == his, shown()
+    for where in ((), ("--tab", open_new(env, KNOWN))):
+        said = page(env, "go", f"{KNOWN}/basic", *where, status=1)
+        assert "wants a login in a dialog" in said, said
+    assert shown() == his, shown()
+    print("ok: an agent's work leaves his tab and his typing alone")
+
+
+def check_slow(env: dict, browser: Browser) -> None:
+    """Pages that take their time, are replaced or stop answering."""
+    tab = open_new(env, f"{KNOWN}/slowly")
+    on = ("--tab", tab)
+    text = page(env, "read", *on)
+    said = page(env, "click", ref_of(text, "Slow link"), *on)
+    assert "left the page" not in said, said
+    page(env, "wait", "--url", "*/slow?3", *on)
+    page(env, "go", f"{KNOWN}/slowly", *on)
+    text = page(env, "read", *on)
+    page(env, "select", ref_of(text, "Sort by"), "Price", *on)
+    page(env, "wait", "--url", "*/second", *on)
+    page(env, "go", f"{KNOWN}/slowly", *on)
+    text = page(env, "read", *on)
+    page(env, "click", ref_of(text, "Order now"), *on)
+    page(env, "wait", "--url", "*/sent", *on)
+    page(env, "go", f"{KNOWN}/slowly?busy", *on)
+    text = page(env, "read", *on)
+    # A page in the background is slowed down, so this one is on show.
+    base.tabctl(env, "open", f"{KNOWN}/slowly?busy")
+    said = page(env, "wait", "--timeout", 3, *on)
+    assert "still changing" in said, said
+    said = page(env, "click", ref_of(text, "Send mail"), *on, status=1)
+    assert "may have been done" in said, said
+    said = page(env, "scroll", "down", *on, status=1)
+    assert "show a dialog that only the user" in said, said
+    said = page(env, "go", f"{KNOWN}/cut")
+    assert "cannot be read" in said, said
+    page(env, "read", "--tab", open_new(env, f"{KNOWN}/rows"))
+    record = Path(env["HOME"]).parent / "log.jsonl"
+    entries = [json.loads(x) for x in record.read_text().split("\n") if x]
+    ended = {(e.get("element"), e.get("effect")): e for e in entries}
+    assert ('link "Slow link"', "follow") in ended, entries
+    assert ('combobox "Sort by"', "choose") in ended, entries
+    order = ended['button "Order now"', "submit"]
+    assert order["to"] == f"{KNOWN}/sent", order
+    assert any(
+        e.get("result") == "unclear" and "Send mail" in e.get("element", "")
+        for e in entries
+    ), entries
+    said = browser.open_panel()
+    browser.close_panel()
+    assert 'perhaps pressed button "Send mail"' in said, said
+    assert 'sent a form by button "Order now"' in said, said
+    print("ok: what is said and recorded of slow and stuck pages is true")
+
+
 def check_ways(env: dict, _browser: Browser) -> None:
     """An agent may go to any site and send it anything."""
     tab = open_new(env, f"{KNOWN}/ways")
@@ -1027,6 +1134,8 @@ PARTS = {
     "act": check_act,
     "app": check_app,
     "waiting": check_waiting,
+    "apart": check_apart,
+    "slow": check_slow,
     "ways": check_ways,
     "login": check_login,
     "panel": check_panel,

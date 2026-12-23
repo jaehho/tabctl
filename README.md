@@ -136,7 +136,7 @@ What it does not do:
 
 #### What does not work
 
-Clicks and typing are ordinary scripted events, which a site can tell from yours and may ignore; `tabctl` says when nothing on the page changed. Files cannot be uploaded yet. Frames from other sites are not read. A question that a page asks in a dialog of Firefox's own (`confirm`) is yours to answer, and holds up what agents can do in that tab. More is in [#9](https://github.com/jaehho/tabctl/issues/9).
+Clicks and typing are ordinary scripted events, which a site can tell from yours and may ignore; `tabctl` says when nothing on the page changed. Files cannot be uploaded yet. Frames from other sites are not read. A question that a page asks in a dialog of Firefox's own (`confirm`) is yours to answer, and holds up what agents can do in that tab. A page that you have worked in and that asks before it is left stays as it is, and so does one whose server wants a login in such a dialog, since those would switch you to that tab. More is in [#9](https://github.com/jaehho/tabctl/issues/9).
 
 ## How it works
 
@@ -176,7 +176,7 @@ It runs the tests and lint, writes the version into `extension/manifest.json`, `
 ```sh
 make test            # rules, the host's protocol and the launcher, on scratch sockets
 make check-firefox   # end to end in a headless Firefox (~40 s)
-make check-page      # `tabctl page` the same way (~2 min)
+make check-page      # `tabctl page` the same way (~3 min)
 make try             # this tree's extension in a Firefox window with a profile of its own
 make lint
 ```

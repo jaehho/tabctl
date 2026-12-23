@@ -116,6 +116,7 @@ async function receive(from, message) {
     retryMs = RETRY_MS.first;
     if (!channel && message.key) {
       channel = makeChannel(message.key);
+      tellHost({ event: "hello" }, { isSigned: true });
     }
     return;
   }
@@ -146,7 +147,13 @@ async function answer({ id, cmd, args }) {
   try {
     const handler = Object.hasOwn(HANDLERS, cmd) ? HANDLERS[cmd] : null;
     if (!handler) {
-      throw new Error(`unknown command: ${cmd}`);
+      // A host that knows of `tabctl page` signs what it asks for it.
+      throw new Error(
+        cmd.startsWith("page-")
+          ? "tabctl's native host is older than the extension: it is a new " +
+              "one once Firefox has been restarted"
+          : `unknown command: ${cmd}`,
+      );
     }
     const result = await handler(args ?? {});
     tellHost({ id, ok: true, result });

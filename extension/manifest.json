@@ -15,6 +15,7 @@
     }
   },
   "permissions": ["nativeMessaging", "publicSuffix", "scripting", "tabs", "tabGroups"],
+  "optional_permissions": ["webRequest", "webRequestBlocking"],
   "optional_host_permissions": ["http://*/*", "https://*/*"],
   "action": {
     "default_title": "Agents are switched off",
