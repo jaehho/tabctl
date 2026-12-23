@@ -86,10 +86,9 @@ urls = ["https://docs.*", "https://*.readthedocs.io/*"]
 
 Click tabctl's button in Firefox's toolbar and press "Switch on". From then until you switch it off, or Firefox quits, any agent on this computer can work in all your open tabs, signed in as you, and nothing it does waits for you. Nothing but that button switches it on: `tabctl` has no command for it. The first time, Firefox asks whether tabctl may access all sites.
 
-**tabctl is not a security boundary.** While it is switched on, an agent can do in your Firefox whatever you can: read your mail, send, buy, post and delete. Text on a page may talk it into something you did not ask for. tabctl marks page text as the page's, never shows an agent your passwords, and keeps a [record](#the-record) for you to read; what an agent does is between you and the agent.
+**tabctl is not a security boundary.** While it is switched on, an agent can do in your Firefox whatever you can: read your mail, send, buy, post and delete. Text on a page may talk it into something you did not ask for. tabctl marks page text as the page's, fills in your logins without showing an agent the password, and keeps a [record](#the-record) that you can read. The rest is up to you and the agent.
 
 An agent can do this:
-An agent can then do this:
 
 ```sh
 tabctl page ls                             # all open tabs, with their numbers
