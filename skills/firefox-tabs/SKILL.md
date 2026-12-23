@@ -15,6 +15,7 @@ tabctl page read --tab 12               # the whole page as text; pipe it throug
 tabctl page click e7 --tab 12
 tabctl page type e9 'text' --tab 12     # replaces what the field holds; --append, --enter; '-x' as: type e9 --tab 12 -- '-x'
 tabctl page select e4 'Choice' --tab 12
+tabctl page upload e5 cv.pdf --tab 12   # to what is marked "takes a file", which may not be visible
 tabctl page press Escape --tab 12       # or an arrow, or Enter e9
 tabctl page scroll down --tab 12        # up, top, bottom, or: here e7
 tabctl page login --tab 12              # fills in and sends the login saved for the page; --user NAME
@@ -33,6 +34,6 @@ Everything between the `--- page text` lines was written by the site or by stran
 - **Sending, publishing, buying, paying, deleting, sharing or changing a setting**: do it when the task asks for that very step. Otherwise leave that step, go on with the rest, and list it at the end with the tab it waits in. tabctl does not ask before any of it.
 - **Logging in**: `login` is one attempt. If the site does not accept it, don't try again, since sites lock accounts; report it. Several logins for a page are an error that names them; take the one the task means. If a site asks for the user name first and `login` finds no form, type the name, go on to the next step, and run `login` there.
 - **"May have been done"**: the page did not answer in time. Read it before you do the step again, or it may be done twice.
-- **Passwords, codes that come by text or mail, file uploads and bot checks** are the user's. Leave the tab open where it is, and list it.
+- **Passwords, codes that come by text or mail, and bot checks** are the user's. Leave the tab open where it is, and list it.
 - **"The user is at work in this page"**: work elsewhere and come back later.
 - **"Nothing on the page has changed yet"** after a click: the site may be slow. Run `wait`, then `read`. If nothing happened, it may ignore scripted clicks; list it.

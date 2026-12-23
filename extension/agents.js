@@ -215,11 +215,13 @@ async function writeFirst(request, entry) {
 // may be written down.
 async function describeRequest(command, args) {
   const { tabId = null, url, kind, key, ref, text, option, user, to, by } = args;
+  const { paths } = args;
   const record = {
     at: Date.now(),
     command: command === "act" ? String(kind) : command,
     tabId,
     by,
+    files: paths?.map((path) => clean(path, ADDRESS_LIMIT)),
     to: url ?? to,
     key: key ?? option ?? user,
     text: kind === "type" ? null : text,
@@ -243,7 +245,7 @@ async function describeRequest(command, args) {
   return record;
 }
 
-const toEntry = ({ command, tabId, address, to, element, key, text }) =>
+const toEntry = ({ command, tabId, address, to, element, key, text, files }) =>
   compact({
     command: clean(command),
     tab: tabId,
@@ -252,6 +254,7 @@ const toEntry = ({ command, tabId, address, to, element, key, text }) =>
     element: clean(element),
     key: clean(key),
     text: clean(text, TYPED_LIMIT),
+    files,
   });
 
 // The last look of each command that waits, {at, writtenAt}, by the command's
@@ -332,6 +335,9 @@ async function recorded(request, command, handler, args) {
 browser.runtime.onMessage.addListener((message, sender) => {
   if (sender.tab && Number.isFinite(message?.pauseMs)) {
     return new Promise((resolve) => setTimeout(resolve, message.pauseMs));
+  }
+  if (sender.tab && message?.takeFiles) {
+    return takeFiles(message.takeFiles);
   }
   const panel = browser.runtime.getURL("panel.html");
   if (sender.tab || !sender.url?.startsWith(panel)) {
@@ -679,6 +685,39 @@ async function goTo({ tabId = null, url }, record) {
     await browser.tabs.update(tabId, { url: href });
     return { ...(await stateOf(tabId)), from: tellTab(opened.tab).url, asked: href };
   });
+}
+
+// --- Files ---
+
+// What an agent is about to upload, by the number its command made up: the
+// files' names, types and bytes, which come in parts, since Firefox takes a
+// message of at most 1 MiB from a host.
+const uploads = new Map();
+// Longer than a command waits for the user to be done in the page.
+const UPLOAD_KEPT_MS = 60000;
+
+function takePart({ upload, file, name, type, lastModified, part }) {
+  requireOn();
+  if (!uploads.has(upload)) {
+    uploads.set(upload, { files: [], timer: null });
+  }
+  const held = uploads.get(upload);
+  clearTimeout(held.timer);
+  held.timer = setTimeout(() => uploads.delete(upload), UPLOAD_KEPT_MS);
+  held.files[file] ??= { name, type, lastModified, parts: [] };
+  held.files[file].parts.push(Uint8Array.fromBase64(part));
+}
+
+async function takeFiles(upload) {
+  const { files, timer } = uploads.get(upload);
+  clearTimeout(timer);
+  uploads.delete(upload);
+  return Promise.all(
+    files.map(async ({ parts, ...file }) => ({
+      ...file,
+      data: await new Blob(parts).arrayBuffer(),
+    })),
+  );
 }
 
 // --- Logging in ---

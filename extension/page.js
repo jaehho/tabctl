@@ -73,6 +73,7 @@ globalThis.tabctlPage ??= (() => {
     "button",
     "checkbox",
     "combobox",
+    "file chooser",
     "link",
     "listbox",
     "menuitem",
@@ -414,6 +415,9 @@ globalThis.tabctlPage ??= (() => {
     return text ? `, in "${cut(plain(text), AROUND_LIMIT)}"` : "";
   }
 
+  const isFileChooser = (element) =>
+    element.localName === "input" && element.type === "file";
+
   // Whether a field's value is its label, not something typed in.
   function isPressed({ type }) {
     return ["button", "submit", "reset", "image"].includes(type);
@@ -539,6 +543,9 @@ globalThis.tabctlPage ??= (() => {
     if (element.localName === "input" && lookUp(FORMS, element.type)) {
       states.push(`takes ${FORMS[element.type]}`);
     }
+    if (isFileChooser(element)) {
+      states.push(element.multiple ? "takes files" : "takes a file");
+    }
     return states;
   }
 
@@ -587,6 +594,21 @@ globalThis.tabctlPage ??= (() => {
       }
     }
 
+    // Pages mostly hide their file choosers behind a button of their own.
+    function addHiddenChoosers(node, depth) {
+      for (const each of [node, ...node.querySelectorAll("input[type=file]")]) {
+        if (isFileChooser(each)) {
+          flush(depth);
+          const role = roleOf(each);
+          const states = [...statesOf(each, role), UNSEEN];
+          const line = { depth, role, name: nameOf(each, role), states };
+          line.ref = refOf(each);
+          addDetails(line, each, role);
+          lines.push(line);
+        }
+      }
+    }
+
     // `named` is set inside an element that is named by its content, whose
     // text has been said already, and `unseen` in one that hides its own.
     function visitChildren(element, depth, named, unseen) {
@@ -626,9 +648,14 @@ globalThis.tabctlPage ??= (() => {
         node.getAttribute("aria-hidden") === "true" ||
         (!node.checkVisibility() && style.display !== "contents")
       ) {
+        addHiddenChoosers(node, depth);
         return;
       }
       const block = !/^(inline|contents)/.test(style.display);
+      if (style.visibility !== "visible" && isFileChooser(node)) {
+        addHiddenChoosers(node, depth);
+        return;
+      }
       if (style.visibility !== "visible") {
         // An element in a hidden one may be visible; its text is not.
         for (const child of node.children) {
@@ -775,7 +802,10 @@ globalThis.tabctlPage ??= (() => {
       line.moreOptions = Math.max(options.length - OPTIONS_LIMIT, 0);
       return;
     }
-    if (holds) {
+    if (isFileChooser(element)) {
+      const names = [...element.files].map(({ name }) => name).join(", ");
+      line.value = cut(names, VALUE_LIMIT);
+    } else if (holds) {
       line.value = cut(element.value, VALUE_LIMIT);
     } else if (isEditingHost(element)) {
       line.value = cut(squash(element.innerText), VALUE_LIMIT);
@@ -1061,8 +1091,11 @@ globalThis.tabctlPage ??= (() => {
       return point;
     }
     const reached = reachedFrom(point.target);
-    if (reached.some((e) => e.localName === "input" && e.type === "file")) {
-      return { error: "tabctl cannot choose files" };
+    const chooser = reached.find(isFileChooser);
+    if (chooser) {
+      return {
+        error: `this chooses a file: \`tabctl page upload ${refOf(chooser)} FILE\` does`,
+      };
     }
     const link = reached.find((e) => e.matches(":any-link"));
     const address = link ? addressOf(link) : null;
@@ -1325,6 +1358,45 @@ globalThis.tabctlPage ??= (() => {
     return {
       effect: "choose",
       done: `chose ${label} in ${describe(element)}`,
+      changed: true,
+    };
+  }
+
+  // Gives a file chooser the files that agents.js holds under `upload`.
+  async function upload(element, { upload, count }) {
+    const chooser = reachedFrom(element).find(isFileChooser);
+    if (!chooser) {
+      return {
+        error:
+          `${describe(element)} takes no files: read the page for a file ` +
+          "chooser, which some pages only add after a click",
+      };
+    }
+    if (isDisabled(chooser)) {
+      return { error: `${describe(chooser)} is disabled` };
+    }
+    if (chooser.webkitdirectory) {
+      return { error: `${describe(chooser)} takes a folder, which tabctl cannot give` };
+    }
+    if (count > 1 && !chooser.multiple) {
+      return { error: `${describe(chooser)} takes one file` };
+    }
+    const given = await browser.runtime.sendMessage({ takeFiles: upload });
+    const view = chooser.ownerDocument.defaultView;
+    const chosen = new view.DataTransfer();
+    for (const { data, name, ...how } of given) {
+      // Made by the page's own window, so that the page may read it.
+      chosen.items.add(new view.File([data], name, how));
+    }
+    await watching(chooser, () => {
+      chooser.files = chosen.files;
+      chooser.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      chooser.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const names = given.map(({ name }) => cut(plain(name), SAID_LIMIT)).join(", ");
+    return {
+      effect: "upload",
+      done: `gave ${names} to ${describe(chooser)}`,
       changed: true,
     };
   }
@@ -1686,6 +1758,7 @@ globalThis.tabctlPage ??= (() => {
       press: () => keyOutcome(element, key),
       type: () => ({ effect: "type" }),
       select: () => ({ effect: "choose" }),
+      upload: () => ({ effect: "upload" }),
     }[kind]?.();
     return {
       element: describe(element),
@@ -1699,6 +1772,7 @@ globalThis.tabctlPage ??= (() => {
     type,
     select,
     scroll,
+    upload,
     press: pressKey,
   };
 

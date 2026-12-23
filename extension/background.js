@@ -136,6 +136,17 @@ async function receive(from, message) {
 }
 
 async function answerPage({ id, cmd, args }) {
+  if (cmd === "page-part") {
+    // Part of a file on its way here; the upload itself is recorded.
+    let error;
+    try {
+      takePart(args);
+    } catch (problem) {
+      error = String(problem.message ?? problem);
+    }
+    tellHost({ id, ok: !error, error, result: null, log: null }, { isSigned: true });
+    return;
+  }
   // agents.js
   const reply = Object.hasOwn(PAGE_HANDLERS, cmd)
     ? await recorded(id, cmd.replace("page-", ""), PAGE_HANDLERS[cmd], args ?? {})

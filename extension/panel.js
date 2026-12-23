@@ -26,12 +26,13 @@ const timeOf = (at) =>
   new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 // What changed something. All else shrinks to a line.
-const TOLD = new Set(["submit", "press", "login"]);
+const TOLD = new Set(["submit", "press", "login", "upload"]);
 const isTold = ({ result, effect }) =>
   result === "unclear" || (result === "done" && TOLD.has(effect));
 
 function sayEntry(entry) {
   const { command, result, effect, element, key, around, to, said, address } = entry;
+  const names = (entry.files ?? []).map((path) => path.split("/").at(-1)).join(", ");
   if (result === "failed") {
     return `failed: ${said}`;
   }
@@ -39,6 +40,7 @@ function sayEntry(entry) {
     login: result === "done" ? said : `logged in`,
     submit: `sent a form by ${element}${around} to ${to}`,
     press: element ? `pressed ${key ? `${key} in ` : ""}${element}${around}` : said,
+    upload: `gave ${names} to ${element}${around}`,
     open: `opened ${to}`,
     follow: `followed ${element} to ${to}`,
   }[effect];
