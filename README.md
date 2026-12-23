@@ -8,7 +8,7 @@ A Firefox extension keeps a connection open to a small native host, and the `tab
 
 ## Install
 
-Needs Firefox 140 or later and Python 3.11 or later, with nothing beyond the standard library. For agents to log in, it also needs [`rbw`](https://github.com/doy/rbw), a command-line client for Bitwarden, set up with your account.
+Needs Firefox 140 or later and Python 3.11 or later, with nothing beyond the standard library. For agents to log in, it also needs [`rbw`](https://github.com/doy/rbw), a command-line client for Bitwarden, set up with your account, and before Firefox 153 it refuses a login form that goes to another host of the same site.
 
 ```sh
 make install   # tabctl and tabctl-native-host in ~/.local/bin, and Firefox's native host manifest
@@ -140,7 +140,7 @@ Clicks and typing are ordinary scripted events, which a site can tell from yours
 
 ## How it works
 
-When the extension starts it connects to the native host `dev.jaeho.tabctl` (`tabctl native-host`, `src/tabctl/host.py`), which Firefox starts and keeps while the connection is open, and reconnects with a growing delay if it closes. The host listens on `$XDG_RUNTIME_DIR/tabctl/host.sock`, readable by this user only. Each `tabctl` call sends one JSON request line there; the host passes it to the extension (`extension/background.js`) with an id and returns the extension's reply. Replies wait up to 4 s, and the command up to 6 s.
+When the extension starts it connects to the native host `dev.jaeho.tabctl` (`tabctl native-host`, `src/tabctl/host.py`), which Firefox starts and keeps while the connection is open, and reconnects with a growing delay if it closes. The host listens on `$XDG_RUNTIME_DIR/tabctl/host.sock`, readable by this user only. Each `tabctl` call sends one JSON request line there; the host passes it to the extension (`extension/background.js`) with an id and returns the extension's reply. Replies wait up to 4 s, and the command up to 6 s; for `tabctl page`, which may wait for a slow page, 14 s and 16 s.
 
 Whether agents are switched on, and what they may do where, is held in the extension alone (`extension/agents.js`), in memory. `extension/page.js` is put into a page at each `tabctl page` call, and reads it and acts on it there. The host holds the logins (`src/tabctl/vault.py`), in memory that is kept out of swap and closed to your other programs, and writes the record (`src/tabctl/pagelog.py`). Other programs of yours can open the pipes between Firefox and the host, so whatever concerns agents is signed there with a key that is new for each host, and passwords are hidden (`src/tabctl/channel.py`).
 

@@ -6,7 +6,9 @@
 "use strict";
 
 globalThis.tabctlPage ??= (() => {
-  const elements = new Map(); // by reference
+  // WeakRefs by reference, so that what a page removes is freed.
+  const elements = new Map();
+  const removed = new FinalizationRegistry((ref) => elements.delete(ref));
   const references = new WeakMap();
   // Fields that have been password fields, so one stays secret after a
   // "show password" button turns it into a text field.
@@ -18,18 +20,15 @@ globalThis.tabctlPage ??= (() => {
     if (!ref) {
       ref = `e${nextRef++}`;
       references.set(element, ref);
-      elements.set(ref, element);
+      elements.set(ref, new WeakRef(element));
+      removed.register(element, ref);
     }
     return ref;
   }
 
   function resolve(ref) {
-    const element = elements.get(ref);
-    if (!element?.isConnected) {
-      elements.delete(ref);
-      return null;
-    }
-    return element;
+    const element = elements.get(ref)?.deref();
+    return element?.isConnected ? element : null;
   }
 
   // --- What an element is ---
@@ -845,7 +844,12 @@ globalThis.tabctlPage ??= (() => {
   // tell from the user's own (isTrusted is false). That is meant: nothing
   // here may pass for the user.
 
-  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // Firefox holds a microtask back while the page shows a dialog, so a pause
+  // lasts as long as the dialog does, and the action is told as unanswered.
+  const pause = async (ms) => {
+    await browser.runtime.sendMessage({ pauseMs: ms });
+    await new Promise((resolve) => queueMicrotask(resolve));
+  };
   const NOTICE_MS = 400;
   const LOOK_MS = 150;
 
@@ -1599,6 +1603,10 @@ globalThis.tabctlPage ??= (() => {
     if (found.error) {
       return found;
     }
+    const asks = asksToStay();
+    if (asks) {
+      return { error: asks };
+    }
     const wants = [
       found.user && "user",
       found.password && "password",
@@ -1693,10 +1701,12 @@ globalThis.tabctlPage ??= (() => {
     scroll,
     press: pressKey,
   };
-  let acting = false;
 
-  async function act({ kind, ref, ...request }) {
-    // One at a time, so that what follows an action is that action's.
+  // task, when the page is free for an agent: one action at a time, so that
+  // what follows an action is that action's, and none while the user is at
+  // work there, whose focus it would take.
+  let acting = false;
+  const whenFree = (task) => async (given) => {
     if (acting) {
       return {
         error:
@@ -1707,6 +1717,15 @@ globalThis.tabctlPage ??= (() => {
     if (navigator.userActivation?.isActive) {
       return { error: "the user is at work in this page: try again shortly" };
     }
+    acting = true;
+    try {
+      return await task(given);
+    } finally {
+      acting = false;
+    }
+  };
+
+  async function act({ kind, ref, ...request }) {
     const action = lookUp(ACTIONS, kind);
     if (!action) {
       return { error: `unknown action: ${kind}` };
@@ -1723,12 +1742,7 @@ globalThis.tabctlPage ??= (() => {
     }
     // Before the action, which may change or remove it.
     const named = element && describe(element);
-    acting = true;
-    try {
-      return { element: named, ...(await action(element, request)) };
-    } finally {
-      acting = false;
-    }
+    return { element: named, ...(await action(element, request)) };
   }
 
   // Each call says from which number new references may go on, and
@@ -1752,8 +1766,8 @@ globalThis.tabctlPage ??= (() => {
     read: numbered(read),
     look: numbered(look),
     readyToLeave: numbered(readyToLeave),
-    act: numbered(act),
-    seekLogin: numbered(seekLogin),
-    fillLogin: numbered(fillLogin),
+    act: numbered(whenFree(act)),
+    seekLogin: numbered(whenFree(seekLogin)),
+    fillLogin: numbered(whenFree(fillLogin)),
   };
 })();

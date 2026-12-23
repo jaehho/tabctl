@@ -253,19 +253,22 @@ const toEntry = ({ command, tabId, address, to, element, key, text }) =>
     text: clean(text, TYPED_LIMIT),
   });
 
-// The last look of a wait: {what, at, writtenAt}.
-let lastLook = null;
+// The last look of each wait that goes on, {at, writtenAt}, by what it is at.
+const looks = new Map();
 
 function isSameLook(command, { tabId, address, text, at }) {
   if (command !== "check") {
     return false;
   }
   const what = JSON.stringify([tabId, address, text]);
-  const goesOn =
-    lastLook?.what === what &&
-    at - lastLook.at < LOOK_GAP_MS &&
-    at - lastLook.writtenAt < LOOK_ENTRY_MS;
-  lastLook = { what, at, writtenAt: goesOn ? lastLook.writtenAt : at };
+  for (const [other, look] of looks) {
+    if (at - look.at >= LOOK_GAP_MS) {
+      looks.delete(other);
+    }
+  }
+  const last = looks.get(what);
+  const goesOn = last !== undefined && at - last.writtenAt < LOOK_ENTRY_MS;
+  looks.set(what, { at, writtenAt: goesOn ? last.writtenAt : at });
   return goesOn;
 }
 
@@ -322,8 +325,12 @@ async function recorded(request, command, handler, args) {
 }
 
 // Pages cannot send messages here, but the extension's own script in a
-// page can, and only the panel speaks for the user.
+// page can, and only the panel speaks for the user. page.js asks for a pause,
+// since Firefox slows the timers of pages in the background.
 browser.runtime.onMessage.addListener((message, sender) => {
+  if (sender.tab && Number.isFinite(message?.pauseMs)) {
+    return new Promise((resolve) => setTimeout(resolve, message.pauseMs));
+  }
   const panel = browser.runtime.getURL("panel.html");
   if (sender.tab || !sender.url?.startsWith(panel)) {
     return undefined;
@@ -431,12 +438,22 @@ async function stateOf(tabId) {
   };
 }
 
+// The tab after something was done in it, as `done` tells.
+async function stateAfter(tabId, done) {
+  const state = await stateOf(tabId).catch(() => null);
+  return state ? { done, ...state } : { done: `${done}, and the tab was closed` };
+}
+
 // Runs one of page.js's functions in the tab's top document, or in the
 // document given and in no other, and returns {result, documentId}; the
 // result is null when the page was unloaded before it had one.
 async function callPage({ tab, entry, origin }, name, args = {}, document = null) {
   if (origin === null) {
     throw new Error(`the tab shows ${tab.url}, which tabctl cannot enter`);
+  }
+  if (tab.discarded) {
+    // page.py waits for checkPage to load it, and asks again.
+    throw new Error("Firefox has not loaded this tab yet: `tabctl page wait` does");
   }
   const run = async () => {
     const [{ documentId }] = await browser.scripting
@@ -558,10 +575,14 @@ function hasText({ whole }, text) {
 // page wait` asks for again and again.
 async function checkPage({ tabId, text = null }, record) {
   const opened = await enterTab(tabId, record);
-  const { entry } = opened;
+  const { entry, tab } = opened;
   const state = await stateOf(tabId);
   if (!state.access) {
     return state;
+  }
+  if (tab.discarded) {
+    await browser.tabs.reload(tabId);
+    return { ...state, loading: true };
   }
   // A page that is just being replaced fails; the next call finds the new
   // one.
@@ -614,7 +635,7 @@ async function actOnPage({ tabId, ...request }, record) {
       const made = await openInTab(opens, opened.tab);
       return { ...told, changed: true, ...made };
     }
-    return { ...told, ...(await stateOf(tabId)) };
+    return { ...told, ...(await stateAfter(tabId, told.done)) };
   });
 }
 
@@ -623,7 +644,7 @@ async function openInTab(url, opener = null) {
   const tab = await browser.tabs.create({
     url,
     active: false,
-    ...(opener && { openerTabId: opener.id }),
+    ...(opener && { openerTabId: opener.id, windowId: opener.windowId }),
   });
   rememberOpening(tab, url); // background.js
   entryOf(tab.id).actedAt = Date.now();
@@ -803,9 +824,8 @@ async function logIn({ tabId, user = null }, record) {
     const done = `filled in the saved ${what} of ${fill.user} and sent the form, once`;
     Object.assign(record, { effect: "login", said: done });
     return {
-      done,
       changed: result?.changed ?? true,
-      ...(await stateOf(tabId)),
+      ...(await stateAfter(tabId, done)),
     };
   });
 }

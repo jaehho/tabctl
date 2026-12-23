@@ -228,6 +228,14 @@ DRAFT_PAGE = """<!doctype html><title>Draft</title>
 <script>addEventListener("beforeunload", (e) => e.preventDefault())</script>
 """
 
+# A page that keeps the processor busy.
+BURNING_PAGE = """<!doctype html><title>Burning</title>
+<button>Order now</button><button onclick="close()">Close me</button>
+<p id="n"></p><script>setInterval(() => {
+  const end = performance.now() + 20;
+  while (performance.now() < end);
+}, 100)</script>"""
+
 # Actions whose page takes its time, or is replaced.
 SLOW_PAGE = """<!doctype html><title>Slow</title>
 <a href="/slow?3">Slow link</a>
@@ -241,6 +249,7 @@ setInterval(() => { n.textContent = Math.random() }, 100) }</script>"""
 PAGES = {
     "known-example.com/draft": DRAFT_PAGE,
     "known-example.com/slowly": SLOW_PAGE,
+    "known-example.com/burning": BURNING_PAGE,
     "known-example.com/rows": "<!doctype html><title>Rows</title><table>"
     + "".join(f"<tr><td>row {n}<td>{n * 7}</tr>" for n in range(12_000))
     + "</table>",
@@ -311,6 +320,14 @@ class Site(http.server.BaseHTTPRequestHandler):
             )
         if url.path == "/slow":
             time.sleep(int(url.query or 1))
+        if url.path == "/file":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", "attachment")
+            self.send_header("Content-Length", "3")
+            self.end_headers()
+            self.wfile.write(b"abc")
+            return
         if url.path == "/cut":
             self.close_connection = True
             return
@@ -847,6 +864,66 @@ def check_apart(env: dict, browser: Browser) -> None:
     print("ok: an agent's work leaves his tab and his typing alone")
 
 
+def check_tabs(env: dict, browser: Browser) -> None:
+    """Tabs that are not loaded, in another window, busy or closed."""
+    tab = open_new(env, f"{KNOWN}/ways")
+    on = ("--tab", tab)
+    base.tabctl(env, "open", f"{KNOWN}/second", "--new")
+    browser.run(
+        "for (const t of gBrowser.tabs)"
+        " if (!t.selected) gBrowser.discardBrowser(t, true)"
+    )
+    page(env, "read", *on)
+    page(env, "go", f"{KNOWN}/form", *on)
+    text = page(env, "read", *on)
+    browser.run("window.another = OpenBrowserWindow()")
+    time.sleep(3)
+    blank = ref_of(text, "In a new tab")
+    # What a page removes is freed; what it shows keeps its reference.
+    for _ in range(3):
+        browser.run(
+            "for (const what of ['child-gc-request', 'child-cc-request'])"
+            " Services.obs.notifyObservers(null, what)"
+        )
+        time.sleep(1)
+    said = page(env, "click", blank, *on)
+    assert "in a new tab in the background" in said, said
+    browser.run("window.another.close()")
+    said = page(env, "go", f"{KNOWN}/file")
+    assert "may be a download" in said, said
+    page(env, "go", f"{KNOWN}/slow?4")
+    print("ok: unloaded tabs, a second window, a download")
+
+    tab = open_new(env, f"{KNOWN}/burning")
+    on = ("--tab", tab)
+    text = page(env, "read", *on)
+    # Firefox slows the timers of a busy page in the background.
+    time.sleep(35)
+    started = time.monotonic()
+    page(env, "click", ref_of(text, "Order now"), *on)
+    page(env, "click", ref_of(text, "Order now"), *on)
+    took = time.monotonic() - started
+    assert took < 3, took
+    log = Path(env["HOME"]).parent / "log.jsonl"
+    before = log.read_text().count("\n{")
+    waits = [
+        threading.Thread(
+            target=base.run_tabctl,
+            args=(env, "page", "wait", "--timeout", "8", "--tab", str(t)),
+        )
+        for t in (tab, open_new(env, f"{KNOWN}/second"))
+    ]
+    for wait in waits:
+        wait.start()
+    for wait in waits:
+        wait.join()
+    written = log.read_text().count("\n{") - before
+    assert written < 12, written
+    said = page(env, "click", ref_of(text, "Close me"), *on)
+    assert "clicked" in said or "did: click" in said, said
+    print("ok: a busy page in the background, and two agents that wait")
+
+
 def check_slow(env: dict, browser: Browser) -> None:
     """Pages that take their time, are replaced or stop answering."""
     tab = open_new(env, f"{KNOWN}/slowly")
@@ -928,7 +1005,7 @@ def check_ways(env: dict, _browser: Browser) -> None:
     print("ok: any site can be gone to, typed in and sent to")
 
 
-def check_login(env: dict, _browser: Browser) -> None:  # noqa: PLR0915
+def check_login(env: dict, browser: Browser) -> None:  # noqa: PLR0915
     tab = open_new(env, f"{BANK}/login")
     on = ("--tab", tab)
     before = len(Site.loads)
@@ -950,6 +1027,14 @@ def check_login(env: dict, _browser: Browser) -> None:  # noqa: PLR0915
     ask_socket(env, "list", {})
     page(env, "wait", "--text", SECRETS[0], "--timeout", 1, *on, status=1)
     print("ok: a login is filled in and sent once, and then never shown")
+
+    shown = base.tabctl(env, "open", f"{BANK}/login", "--new", "--json")
+    on = ("--tab", shown["tab"]["id"])
+    page(env, "wait", "--url", f"{BANK}/login", *on)
+    browser.click_in_page(300, 300)
+    ask = {"tabId": shown["tab"]["id"], "user": "Ann"}
+    reply = ask_socket(env, "page-login", ask)
+    assert "the user is at work" in reply.get("error", ""), reply
 
     for path, why in (
         ("frame", "no login form"),
@@ -1135,6 +1220,7 @@ PARTS = {
     "app": check_app,
     "waiting": check_waiting,
     "apart": check_apart,
+    "tabs": check_tabs,
     "slow": check_slow,
     "ways": check_ways,
     "login": check_login,

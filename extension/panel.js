@@ -30,14 +30,15 @@ const TOLD = new Set(["submit", "press", "login"]);
 const isTold = ({ result, effect }) =>
   result === "unclear" || (result === "done" && TOLD.has(effect));
 
-function sayEntry({ command, result, effect, element, around, to, said, address }) {
+function sayEntry(entry) {
+  const { command, result, effect, element, key, around, to, said, address } = entry;
   if (result === "failed") {
     return `failed: ${said}`;
   }
   const done = {
     login: result === "done" ? said : `logged in`,
     submit: `sent a form by ${element}${around} to ${to}`,
-    press: element ? `pressed ${element}${around}` : said,
+    press: element ? `pressed ${key ? `${key} in ` : ""}${element}${around}` : said,
     open: `opened ${to}`,
     follow: `followed ${element} to ${to}`,
   }[effect];

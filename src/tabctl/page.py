@@ -36,6 +36,13 @@ WAIT_S = 15.0
 # Firefox takes a message of 1 MiB, in which a character may take more
 # than one byte.
 TYPED_LIMIT = 200_000
+# How often a new tab is found empty and idle until that counts as how
+# it stays: at first it is so for a moment too.
+EMPTY_LOOKS = 5
+ASKS_LOGIN = (
+    "the server wants a login in a dialog of Firefox's own, which only "
+    "the user can fill in"
+)
 USER_WAIT_S = 12
 POLL_S = 0.5
 SLOW_POLL_S = 2
@@ -175,8 +182,21 @@ def add_page_parser(sub) -> None:
 
 def run_page(args: argparse.Namespace, ask: Ask) -> int:
     """Carry out one `tabctl page` command; its exit status."""
+
+    def ask_loaded(command: str, request: dict):
+        """ask, with a tab loaded first that Firefox has not loaded
+        since it started, or has unloaded to save memory."""
+        try:
+            return ask(command, request)
+        except TabctlError as error:
+            if "Firefox has not loaded this tab" not in str(error):
+                raise
+        tab = {"tabId": request["tabId"]}
+        poll(ask, tab, lambda now: not now["loading"], timeout=WAIT_S)
+        return ask(command, request)
+
     try:
-        return COMMANDS[args.action](args, ask)
+        return COMMANDS[args.action](args, ask_loaded)
     except TabctlError as error:
         if str(error).startswith("unknown command: page-"):
             raise TabctlError(
@@ -306,7 +326,9 @@ def describe_act(result: dict) -> str:
     if result.get("reads") is not None:
         reads = clean_text(result["reads"])
         lines.append(f'the field now reads: "{reads}"')
-    if not result.get("changed", True) and not result.get("loading"):
+    if result.get("asksLogin"):
+        lines.append(f"what it leads to is not loaded: {ASKS_LOGIN}")
+    elif not result.get("changed", True) and not result.get("loading"):
         lines.append(
             "nothing on the page has changed yet: `tabctl page wait`, then "
             "read it. Some sites ignore scripted clicks and keys, and what "
@@ -397,18 +419,28 @@ def go_to(args: argparse.Namespace, ask: Ask) -> int:
     is_new = before.get("opened", False)
     tab_id = before["tabId"]
 
+    empty_looks = 0
+
+    def is_empty(now: dict) -> bool:
+        return is_new and now["url"] == "about:blank" and not now["loading"]
+
     def done_loading(now: dict) -> bool:
-        is_blank = is_new and now["url"] == "about:blank"
-        return now["asksLogin"] or not (now["loading"] or is_blank)
+        nonlocal empty_looks
+        empty_looks = empty_looks + 1 if is_empty(now) else 0
+        if now["asksLogin"] or empty_looks >= EMPTY_LOOKS:
+            return True
+        return not (now["loading"] or is_empty(now))
 
     state = poll(ask, {"tabId": tab_id}, done_loading, timeout=WAIT_S)
     if state["asksLogin"]:
-        raise TabctlError(
-            f"not loaded in tab {tab_id}: the server wants a login in a "
-            "dialog of Firefox's own, which only the user can fill in"
-        )
+        raise TabctlError(f"not loaded in tab {tab_id}: {ASKS_LOGIN}")
     if state.get("timedOut"):
         done = f"asked for, and still loading after {WAIT_S:g} s"
+    elif is_empty(state):
+        done = (
+            "asked for, but the new tab stays empty: this may be a download, "
+            "which goes on when the tab is closed"
+        )
     elif not is_new and state["url"] == before["from"] != before["asked"]:
         done = (
             "asked for, but the tab is at the address it was at: this may be "
@@ -467,6 +499,8 @@ def wait_for_page(args: argparse.Namespace, ask: Ask) -> int:
 
     request = {"tabId": args.tab, "text": args.text or args.gone}
     state = poll(ask, request, done, timeout=args.timeout)
+    if state.get("timedOut") and state["asksLogin"]:
+        raise TabctlError(f"the page asked for is not loaded: {ASKS_LOGIN}")
     is_plain = args.url is args.text is args.gone is None
     if state.get("timedOut") and is_plain and state.get("changed"):
         place = f"changed, and still changing, {describe_place(state)}"
@@ -514,6 +548,8 @@ def print_log(args: argparse.Namespace, _ask: Ask) -> int:
                     json.dumps(entry) if args.json else describe_entry(entry)
                 )
                 print(line)
+    except BrokenPipeError:
+        raise
     except OSError as error:
         raise TabctlError(f"no record to read: {error}") from None
     if unreadable:

@@ -210,14 +210,22 @@ def main(argv: list[str] | None = None) -> int:
     try:
         socket_path = find_socket(os.environ, args.instance)
         if args.command == "page":
-            return run_page(args, partial(send_request, socket_path))
-        return run_command(args, socket_path)
+            status = run_page(args, partial(send_request, socket_path))
+        else:
+            status = run_command(args, socket_path)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # What reads the output, such as `head`, has had enough. Python
+        # writes the rest when it exits, which would fail again.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 1
     except TabctlError as error:
         print(f"tabctl: {error}", file=sys.stderr)
         return 1
     except (OSError, ValueError, TypeError) as error:
         print(f"tabctl: {error}", file=sys.stderr)
         return 1
+    return status
 
 
 def run_command(args: argparse.Namespace, socket_path: Path) -> int:
