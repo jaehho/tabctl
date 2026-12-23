@@ -245,7 +245,6 @@ class HostVault(unittest.TestCase):
                 "state": "ready",
                 "count": 3,
                 "missed": 0,
-                "hosts": ["bank.example", "shop.example"],
             },
         )
         self.wait_until(lambda: not (self.home / "open").exists())

@@ -128,11 +128,10 @@ class Host(unittest.TestCase):
             number = request["id"]
             host.say({"event": "log", "request": number, "entry": {}})
             self.assertIn("not set up", host.hear()["error"])
-            host.say({"id": number, "ok": True, "log": {"result": "done"}})
-            with self.assertRaisesRegex(
-                TabctlError, "done, but this could not"
-            ):
-                asked.result()
+            ended = {"result": "done"}
+            host.say({"id": number, "ok": True, "result": 5, "log": ended})
+            self.assertIn("not set up", host.hear()["logProblem"])
+            self.assertEqual(asked.result(), 5)
 
     def test_heeds_only_what_the_extension_has_signed(self):
         host = self.start_host()

@@ -72,6 +72,10 @@ class Relay:
         self._ids = itertools.count(1)
         self._waiting: dict[int, tuple[str, asyncio.Future]] = {}
 
+    def tell(self, message: dict) -> None:
+        """Send what wants no reply."""
+        self._send(message)
+
     def take_id(self) -> int:
         return next(self._ids)
 
@@ -177,10 +181,7 @@ async def answer_request(
         try:
             log.end(request_id, reply.pop("log", unsaid))
         except LogError as error:
-            # A command that failed says why itself.
-            if reply.get("ok"):
-                problem = f"done, but this could not be recorded: {error}"
-                return {"ok": False, "error": problem}
+            relay.tell({"logProblem": str(error)})
     return reply
 
 

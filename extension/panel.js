@@ -1,9 +1,8 @@
-// The panel of the toolbar button: the switch, what agents did and what
-// was refused (agents.js). All text goes in as text: some of it comes from
-// pages.
+// The panel of the toolbar button: the switch, and what agents did
+// (agents.js). All text goes in as text: some of it comes from pages.
 "use strict";
 
-const tell = (what, more = {}) => browser.runtime.sendMessage({ what, ...more });
+const tell = (what) => browser.runtime.sendMessage({ what });
 const part = (id) => document.getElementById(id);
 
 const VAULT_SAYS = {
@@ -26,35 +25,13 @@ function make(tag, text, className = "") {
 const timeOf = (at) =>
   new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
-function listIn(id, items) {
-  part(id).hidden = items.length === 0;
-  part(id).querySelector(":scope > ul").replaceChildren(...items);
-}
-
-function describeRefused({ site, what, at, times }) {
-  const item = make("li", "");
-  const allow = make("button", `Allow ${site}`);
-  allow.addEventListener("click", async () => {
-    await tell("allow", { site });
-    show();
-  });
-  const often = times > 1 ? `, ${times} times` : "";
-  item.append(
-    make("small", `${timeOf(at)}${often}`),
-    make("p", `To ${what}`, "what"),
-    allow,
-  );
-  return item;
-}
-
-// What changed something or was stopped. All else shrinks to a line.
+// What changed something. All else shrinks to a line.
 const TOLD = new Set(["submit", "press", "login"]);
-const isTold = ({ result, effect }) =>
-  result === "refused" || (result === "done" && TOLD.has(effect));
+const isTold = ({ result, effect }) => result === "done" && TOLD.has(effect);
 
 function sayEntry({ command, result, effect, element, around, to, said, address }) {
   if (result !== "done") {
-    return `${result === "refused" ? "" : "failed: "}${said}`;
+    return `failed: ${said}`;
   }
   return {
     login: said,
@@ -160,13 +137,13 @@ async function show() {
     : (state.stopped ?? "Agents are switched off.");
   part("problem").textContent =
     isOn && state.logProblem
-      ? `Agents can do nothing: their record cannot be written (${state.logProblem}).`
+      ? `What agents do is not written to disk: ${state.logProblem}.`
       : "";
   part("switch").textContent = isOn ? "Switch off" : "Switch on";
   part("switch").disabled = false;
   showVault(state);
-  listIn("refused", state.refused.map(describeRefused));
-  listIn("log", describeLog(state.log));
+  part("log").hidden = state.log.length === 0;
+  part("log").querySelector(":scope > ul").replaceChildren(...describeLog(state.log));
 }
 
 part("switch").disabled = true;

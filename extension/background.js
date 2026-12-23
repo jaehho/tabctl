@@ -220,7 +220,6 @@ async function openUrl({
   newTab = false,
   perOrigin = false,
 }) {
-  await noteOpening(url); // agents.js
   const origin = perOrigin ? originOf(url) : null;
   const found = newTab ? undefined : await findTab(url, matchParams);
   const opened = found
@@ -307,7 +306,6 @@ function originOf(url) {
 // history entry, and neither made active nor focused, since it follows
 // the user's work elsewhere; tab is null when no tab shows url.
 async function gotoUrl({ url, matchParams = [] }) {
-  await noteOpening(url); // agents.js
   const found = await findTab(url, matchParams);
   if (!found) {
     return { tab: null };

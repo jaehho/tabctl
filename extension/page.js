@@ -420,46 +420,56 @@ globalThis.tabctlPage ??= (() => {
     return ["button", "submit", "reset", "image"].includes(type);
   }
 
-  const SECRET_AUTOCOMPLETE =
-    /(^|\s)(cc-|one-time-code|(current|new)-password)/i;
+  const SECRET_AUTOCOMPLETE = /(^|\s)(one-time-code|(current|new)-password)/i;
   // Matched against a field's names, as separate words.
   const SECRET_NAME = new RegExp(
     "passw|passcode|passphrase|senha|contrase|mot de passe|kennwort|" +
-      "비밀번호|암호|cvv|cvc|\\botp|otp\\b|pin ?code|" +
-      "card ?(number|num\\b|no\\b|nr\\b)|" +
-      "\\b(pwd|pin|2 ?fa|mfa|csc|cc ?(number|num|no|nr)|" +
+      "비밀번호|암호|\\botp|otp\\b|pin ?code|" +
+      "\\b(pwd|pin|2 ?fa|mfa|" +
       "(security|verification|authentication|auth|login) ?code|" +
       "one ?time ?(code|password|pin))\\b",
     "i",
   );
+  const CARD_AUTOCOMPLETE = /(^|\s)cc-/i;
+  const CARD_NAME =
+    /cvv|cvc|card ?(number|num\b|no\b|nr\b)|\b(csc|cc ?(number|num|no|nr))\b/i;
   const inWords = (name) =>
     name
       .replace(/([a-z])([A-Z])|([A-Z])(?=[A-Z][a-z])/g, "$1$3 $2")
       .replace(/(\p{L})(?=\p{N})|(\p{N})(?=\p{L})/gu, "$1$2 ")
       .replace(/[^\p{L}\p{N}]+/gu, " ");
 
-  // Whether a field holds something that must not leave the page.
+  const isField = (element) =>
+    ["input", "select", "textarea"].includes(element.localName) ||
+    isEditingHost(element);
+
+  // Whether what a field is for matches, by its markup and its names.
+  function isMeantFor(element, autocomplete, names) {
+    return (
+      autocomplete.test(element.getAttribute("autocomplete") ?? "") ||
+      (isField(element) &&
+        !isPressed(element) &&
+        namesOf(element).some((name) => names.test(name)))
+    );
+  }
+
+  // Whether a field holds a password or a code, which must not leave the page.
   function isSecret(element) {
-    const isField =
-      ["input", "select", "textarea"].includes(element.localName) ||
-      isEditingHost(element);
     const isDotted = () =>
       !["", "none"].includes(getComputedStyle(element).webkitTextSecurity);
-    if (element.type === "password" || (isField && isDotted())) {
+    if (element.type === "password" || (isField(element) && isDotted())) {
       passwords.add(element);
     }
     return (
       passwords.has(element) ||
-      SECRET_AUTOCOMPLETE.test(element.getAttribute("autocomplete") ?? "") ||
-      (isField &&
-        !isPressed(element) &&
-        [
-          element.name,
-          element.id,
-          element.placeholder,
-          element.getAttribute("title"),
-          ...givenNames(element),
-        ].some((name) => SECRET_NAME.test(inWords(name ?? ""))))
+      isMeantFor(element, SECRET_AUTOCOMPLETE, SECRET_NAME)
+    );
+  }
+
+  // Whether what is typed in a field stays out of the record.
+  function isPrivate(element) {
+    return (
+      isSecret(element) || isMeantFor(element, CARD_AUTOCOMPLETE, CARD_NAME)
     );
   }
 
@@ -1028,15 +1038,6 @@ globalThis.tabctlPage ??= (() => {
     return URL.parse(action || itself, form.baseURI)?.href ?? null;
   }
 
-  // {leaves} when `to` is on another host than the page, for agents.js to
-  // judge. It calls again with `cleared` set to that address, so a page that
-  // has changed it meanwhile is judged again.
-  function leaving(to, by, cleared) {
-    const isAway =
-      /^https?:/.test(to ?? "") && new URL(to).host !== location.host;
-    return isAway && to !== cleared ? { leaves: { to, by } } : null;
-  }
-
   // Firefox lets no scripted submit open a new tab, so it stays in this one.
   function keepInTab(form, submitter) {
     const target =
@@ -1047,7 +1048,7 @@ globalThis.tabctlPage ??= (() => {
     }
   }
 
-  async function click(element, { cleared }) {
+  async function click(element) {
     if (isDisabled(element)) {
       return { error: `${describe(element)} is disabled` };
     }
@@ -1081,13 +1082,6 @@ globalThis.tabctlPage ??= (() => {
       around: around(pressed ?? element),
     };
     const submitter = reached.find(isSubmitter);
-    const away = link
-      ? leaving(address, "link", cleared)
-      : submitter &&
-        leaving(goalOf(submitter.form, submitter), "form", cleared);
-    if (away) {
-      return away;
-    }
     // Firefox opens no new tab for a scripted click, so agents.js does.
     if (
       link &&
@@ -1214,7 +1208,7 @@ globalThis.tabctlPage ??= (() => {
     if (isSecret(element)) {
       return {
         error:
-          `${describe(element)} takes a password, card or code, which ` +
+          `${describe(element)} takes a password or code, which ` +
           "agents do not type: `tabctl page login` fills in a saved login",
       };
     }
@@ -1248,7 +1242,7 @@ globalThis.tabctlPage ??= (() => {
     const holds = rich ? element.innerText : element.value;
     const reads =
       rich || holds === wanted ? null : cut(plain(holds), NAME_LIMIT);
-    return { effect: "type", done, reads, holds, changed: true };
+    return { effect: "type", done, reads, changed: true };
   }
 
   async function select(element, { option }) {
@@ -1258,9 +1252,6 @@ globalThis.tabctlPage ??= (() => {
           `${describe(element)} is not a plain list: click it, read the ` +
           "page and click the choice",
       };
-    }
-    if (isSecret(element)) {
-      return { error: `${describe(element)} takes card details` };
     }
     const wanted = squash(option).toLowerCase();
     const choice = [...element.options].find(
@@ -1365,7 +1356,7 @@ globalThis.tabctlPage ??= (() => {
     }
   }
 
-  async function pressKey(element, { key, cleared }) {
+  async function pressKey(element, { key }) {
     if (!Object.hasOwn(KEYS, key)) {
       return { error: `no such key: ${key}` };
     }
@@ -1381,10 +1372,6 @@ globalThis.tabctlPage ??= (() => {
       const form = element.localName === "input" ? element.form : null;
       if (form) {
         const button = defaultButton(form);
-        const away = leaving(goalOf(form, button), "form", cleared);
-        if (away) {
-          return away;
-        }
         keepInTab(form, button);
       }
     }
@@ -1486,7 +1473,7 @@ globalThis.tabctlPage ??= (() => {
     if (password) {
       const before = fields.slice(0, fields.indexOf(password));
       const user = before.findLast(
-        (e) => together(e, password) && takesText(e) && !isSecret(e),
+        (e) => together(e, password) && takesText(e) && !isPrivate(e),
       );
       return { user: user ?? null, password, codes: null, form: password.form };
     }
@@ -1626,11 +1613,11 @@ globalThis.tabctlPage ??= (() => {
     return { sent: true, changed };
   }
 
-  // What an element is, and whether what is typed there is secret.
+  // What an element is, and whether what is typed there may be written down.
   function look({ ref }) {
     const element = resolve(ref);
     return element
-      ? { element: describe(element), isSecret: isSecret(element) }
+      ? { element: describe(element), isPrivate: isPrivate(element) }
       : { error: `no element ${ref} on the page now: read the page again` };
   }
 

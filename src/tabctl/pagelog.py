@@ -1,8 +1,7 @@
 """The record of what agents did with `tabctl page`, on disk.
 
 The native host adds a line of JSON before each command is carried out
-and one with its result, and a command whose line cannot be written is
-not carried out (PageLog, in host.py, and recorded, in
+and one with its result (PageLog, in host.py, and recorded, in
 extension/agents.js). The file belongs to the user but is append-only,
 which only root can set or undo (chattr(1)): a program that runs as the
 user can add lines, forged ones too, but not change or remove any. So

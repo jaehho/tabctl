@@ -400,7 +400,7 @@ class Vault:
     """The logins for as long as agents are switched on.
 
     `tell` sends a message to the extension. What it learns of the
-    logins without asking is their number and hosts.
+    logins without asking is their number.
     """
 
     def __init__(self, tell: Callable[[dict], None]):
@@ -461,14 +461,12 @@ class Vault:
             # It may still be locking rbw.
             asyncio.get_running_loop().run_in_executor(None, reader.wait)
         self._logins, self._memory = logins, memory
-        hosts = sorted({host for x in logins for host, _ in x.places})
         self._tell(
             {
                 "vault": {
                     "state": "ready",
                     "count": len(logins),
                     "missed": missed,
-                    "hosts": hosts,
                 }
             }
         )

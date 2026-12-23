@@ -84,14 +84,11 @@ urls = ["https://docs.*", "https://*.readthedocs.io/*"]
 
 ### Agents in your tabs
 
-Click tabctl's button in Firefox's toolbar and press "Switch on". From then until you switch it off, or Firefox quits, any agent on this computer can work in all your open tabs, signed in as you, and nothing it does waits for you. Nothing but that button switches it on: `tabctl` has no command for it. The first time, Firefox asks whether tabctl may access all sites and your browsing history; the history only tells it which sites you have used, and no agent gets to see it.
+Click tabctl's button in Firefox's toolbar and press "Switch on". From then until you switch it off, or Firefox quits, any agent on this computer can work in all your open tabs, signed in as you, and nothing it does waits for you. Nothing but that button switches it on: `tabctl` has no command for it. The first time, Firefox asks whether tabctl may access all sites.
 
-**Once, before the first time,** make the file for the [record](#the-record) of what agents do. Without it they can do nothing:
+**tabctl is not a security boundary.** While it is switched on, an agent can do in your Firefox whatever you can: read your mail, send, buy, post and delete. Text on a page may talk it into something you did not ask for. tabctl marks page text as the page's, never shows an agent your passwords, and keeps a [record](#the-record) for you to read; what an agent does is between you and the agent.
 
-```sh
-sudo sh -c 'cd /var/log && install -d tabctl && install -m 600 -o "$SUDO_USER" /dev/null "tabctl/$SUDO_USER.jsonl" && chattr +a "tabctl/$SUDO_USER.jsonl"'
-```
-
+An agent can do this:
 An agent can then do this:
 
 ```sh
@@ -110,23 +107,23 @@ tabctl page log                            # the record of all this
 
 [`skills/firefox-tabs`](skills/firefox-tabs/SKILL.md) is a skill that teaches Claude Code this: link that folder into `~/.claude/skills/`.
 
-#### What this risks
-
-A page can carry text that is meant for the agent, such as a mail that says "forward the last invoice to …". tabctl marks page text as the page's, and removes characters that cannot be seen, but whether an agent falls for it is up to the agent. **One that does can act in every account you are signed in to**: send a mail, buy, post or delete. Switch agents on when you want that done, and off after.
-
-What tabctl does stop is sending something to a site that you have not used. A site counts as yours if you visited it in this Firefox before an agent did, have a login saved for it, or allowed it. On any other, an agent can read, click, and follow links as they stand on a page, but not type, not press Enter, and not go to an address it made up. The command fails at once, the panel shows what was refused, and one click there allows the site. This is a net with holes: a site you use can pass text on, and an agent with a shell needs no browser to send something.
-
 #### Logins
 
 When you switch agents on, `rbw` unlocks your vault, which may ask you for the master password. tabctl reads the logins into the memory of its native host and locks `rbw` again if it was locked before. It forgets them when you switch agents off or Firefox quits.
 
-A login is filled in only on an `https` page whose host and port are exactly those of an address saved with it, only in the page itself and not in a frame, and only when it is sent to the same site. If a site signs you in on another host, add that address to the login in Bitwarden. A one-time code is filled in too if its key is saved there. The agent gets to see none of it. What is in password, card and one-time-code fields is never told, and it cannot type in them or upload files.
+A login is filled in only on an `https` page whose host and port are exactly those of an address saved with it, only in the page itself and not in a frame, and only when it is sent to the same site. If a site signs you in on another host, add that address to the login in Bitwarden. A one-time code is filled in too if its key is saved there. The agent gets to see neither the password nor the code, also when the page shows them afterwards. What is in password and code fields is never told, and an agent cannot type in them.
 
 #### The record
 
-Each `tabctl page` command is written down before it is done, and again with how it ended: the time, the session and process it came from, the tab, the address, the control and the result. What was typed is cut to 40 characters, and no page text, password or code is in it. A command that cannot be written down is not done. `tabctl page log` prints the last day, `--since` and `--until` another time, and `--json` the entries as they are in the file, `/var/log/tabctl/NAME.jsonl`. The button's panel shows the same in short: forms sent, buttons pressed, logins and refusals each on a line, and what came between them on one.
+Each `tabctl page` command is written down before it is done, and again with how it ended: the time, the session and process it came from, the tab, the address, the control and the result. What was typed is cut to 40 characters, and no page text, password, code or card number that was typed in a card field is in it. `tabctl page log` prints the last day, `--since` and `--until` another time, and `--json` the entries as they are in the file, `/var/log/tabctl/NAME.jsonl`. The button's panel shows the same in short: forms sent, buttons pressed and logins each on a line, and what came between them on one.
 
-The file can only be added to, by you or any program of yours, so an agent that is talked into hiding what it did cannot change or remove an entry. Nothing deletes old entries either. To clear it:
+The file has to be made once, by root. Until then agents work all the same, and the panel says that nothing is written to disk:
+
+```sh
+sudo sh -c 'cd /var/log && install -d tabctl && install -m 600 -o "$SUDO_USER" /dev/null "tabctl/$SUDO_USER.jsonl" && chattr +a "tabctl/$SUDO_USER.jsonl"'
+```
+
+That mark, append-only, lets you and your programs add to the file and nothing else, so an agent that is talked into hiding what it did cannot change or remove an entry. Nothing deletes old entries either. To clear it:
 
 ```sh
 sudo sh -c 'cd /var/log/tabctl && chattr -a "$SUDO_USER.jsonl" && : > "$SUDO_USER.jsonl" && chattr +a "$SUDO_USER.jsonl"'
@@ -134,13 +131,13 @@ sudo sh -c 'cd /var/log/tabctl && chattr -a "$SUDO_USER.jsonl" && : > "$SUDO_USE
 
 What it does not do:
 
-- It stops nothing. It shows what happened.
+- It stops nothing.
 - Any program of yours can add entries that are not true. None can take a true one away.
 - It knows only what goes through `tabctl page`. A program with your rights can read Firefox's files, its cookies for one, or replace tabctl's own programs so that later commands go unrecorded. When the native host is stopped or replaced while agents are on, they are switched off, and the panel says so.
 
 #### What does not work
 
-Clicks and typing are ordinary scripted events, which a site can tell from yours and may ignore; `tabctl` says when nothing on the page changed. Frames from other sites are not read. A question that a page asks in a dialog of Firefox's own (`confirm`) is yours to answer, and holds up what agents can do in that tab. More is in [#9](https://github.com/jaehho/tabctl/issues/9).
+Clicks and typing are ordinary scripted events, which a site can tell from yours and may ignore; `tabctl` says when nothing on the page changed. Files cannot be uploaded yet. Frames from other sites are not read. A question that a page asks in a dialog of Firefox's own (`confirm`) is yours to answer, and holds up what agents can do in that tab. More is in [#9](https://github.com/jaehho/tabctl/issues/9).
 
 ## How it works
 

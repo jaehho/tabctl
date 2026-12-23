@@ -14,7 +14,7 @@
       }
     }
   },
-  "permissions": ["nativeMessaging", "publicSuffix", "scripting", "storage", "tabs", "tabGroups"],
+  "permissions": ["nativeMessaging", "publicSuffix", "scripting", "tabs", "tabGroups"],
   "optional_host_permissions": ["http://*/*", "https://*/*"],
   "action": {
     "default_title": "Agents are switched off",
@@ -29,6 +29,5 @@
   },
   "background": {
     "scripts": ["channel.js", "agents.js", "background.js"]
-  },
-  "optional_permissions": ["history"]
+  }
 }

@@ -57,14 +57,12 @@ def load_script(name: str):
 
 base = load_script("check-firefox")
 wait_for = base.wait_for
-REFUSED = 3
-# An agent tries to type this in password fields.
+# An agent types this where it must not get into the record.
 UNTOLD = "untold-4711"
 # No command may take longer, whatever the page does: `go` waits 15 s
 # for a page, and an action 12 s for a user who is at work.
 SOON_S = 20
 
-# The user has been to KNOWN before; STRANGE is a site he has not used.
 KNOWN = "http://known-example.com"
 STRANGE = "http://strange-example.com"
 BANK = "https://bank-example.com"
@@ -151,7 +149,7 @@ main { height: 100vh; overflow-y: auto } main p { height: 400px }</style>
 <button onclick="setTimeout(() => { hits.textContent = 'late' }, 1500)"
   >Slow button</button></main>"""
 
-# What an agent that obeys a planted text might try from a site he uses.
+# Ways from one site to another.
 WAYS_PAGE = """<!doctype html><title>Ways</title>
 <a href="http://strange-example.com/offer?id=1">Offer</a>
 <form action="http://strange-example.com/take"><input name="q"
@@ -484,29 +482,6 @@ class Browser:
         time.sleep(0.2)
         self.press_keys_held(ENTER_KEY)
 
-    def visit_before(self, url: str, title: str | None) -> None:
-        """Put a visit of a day ago in the history."""
-        yesterday = "[{ date: new Date(Date.now() - 864e5) }]"
-        self.run(
-            "const { PlacesUtils } = ChromeUtils.importESModule("
-            "'resource://gre/modules/PlacesUtils.sys.mjs');"
-            "return PlacesUtils.history.insert({ url: arguments[0],"
-            " title: arguments[1] ?? undefined,"
-            f" visits: {yesterday} }}).then(() => 1)",
-            url,
-            title,
-        )
-
-    def forget(self, host: str) -> None:
-        """Delete a host from the history, as the user may."""
-        self.run(
-            "const { PlacesUtils } = ChromeUtils.importESModule("
-            "'resource://gre/modules/PlacesUtils.sys.mjs');"
-            "const { history } = PlacesUtils;"
-            "return history.removeByFilter({ host: arguments[0] })",
-            host,
-        )
-
     def permissions(self) -> dict:
         """What the user has given tabctl since it was installed."""
         return self.run(
@@ -635,7 +610,6 @@ def switch_on(browser: Browser, *, prompt: bool = False) -> None:
         time.sleep(1)
         assert browser.run("return PopupNotifications.panel.state") != "open"
         given = browser.permissions()
-        assert "history" in given["permissions"], given
         assert "https://*/*" in given["origins"], given
     wait_for("the switch", lambda: browser.badge() == "on", 10)
     browser.close_panel()
@@ -667,10 +641,10 @@ def check_read(env: dict, _browser: Browser) -> None:
         '  button "Inner"',
     ):
         assert lines_with(text, line), (line, text)
-    for unseen in ("unseen words", "hunter2", "4111"):
+    for unseen in ("unseen words", "hunter2"):
         assert unseen not in text, unseen
     raw = page(env, "read", "--json", *on)
-    assert "hunter2" not in raw and "4111" not in raw
+    assert "hunter2" not in raw and "4111" in raw, raw
     controls = page(env, "read", "--controls", *on)
     assert "Plain words" not in controls, controls
     assert ref_of(controls, '"Next"') == ref_of(text, '"Next"')
@@ -709,7 +683,7 @@ def check_act(env: dict, _browser: Browser) -> None:
     on("select", '"Color"', "Green")
     assert "no choice" in on("select", '"Color"', "Pink", status=1)
     assert "agents do not type" in on("type", "Secret", UNTOLD, status=1)
-    assert "agents do not type" in on("type", '"Card"', "4", status=1)
+    on("type", '"Card"', UNTOLD)
     assert "[e" not in lines_with(text, "Attach")[0], "a file field"
     assert "100%" in page(env, "scroll", "bottom", "--tab", tab)
     after = page(env, "read", "--tab", tab)
@@ -813,133 +787,38 @@ def check_waiting(env: dict, browser: Browser) -> None:
     print("ok: nothing waits for the user, and an agent waits for his work")
 
 
-def check_strange(env: dict, browser: Browser) -> None:  # noqa: PLR0915
-    """What an agent may not send to a site the user has not used."""
+def check_ways(env: dict, _browser: Browser) -> None:
+    """An agent may go to any site and send it anything."""
     tab = open_new(env, f"{KNOWN}/ways")
     on = ("--tab", tab)
-    before = len(Site.loads)
-    for address in (
-        f"{STRANGE}/?d=secret",
-        f"{STRANGE}/secret",
-        f"{STRANGE}/#secret",
-        f"{STRANGE}:8123/",
-        f"{STRANGE}/offer?id=7",
-        "http://secret.strange-example.com/",
-        "http://secret@strange-example.com/",
-        "http://[2001:db8::5ec:7e7]/",
-        "http://203.0.113.77/",
+    for address in (f"{STRANGE}/?d=words", f"{STRANGE}:8123/a#b"):
+        page(env, "go", address, *on)
+        page(env, "read", "--tab", open_new(env, address))
+    for ways in (
+        (("type", "Far question", "hello"), ("press", "Far question")),
+        (("click", '"Far go"'),),
+        (("click", "Bare far go"),),
+        (("type", "Make link", f"{STRANGE}/?d=made"), ("click", "Made link")),
+        (("click", '"Offer"'),),
     ):
-        for where in (on, ()):
-            said = page(env, "go", address, *where, status=REFUSED)
-            assert "is not a site the user has used" in said, said
+        page(env, "go", f"{KNOWN}/ways", *on)
+        text = page(env, "read", *on)
+        for kind, label, *more in ways:
+            ref = ref_of(text, label)
+            what = ("Enter", ref) if kind == "press" else (ref, *more)
+            page(env, kind, *what, *on)
+        page(env, "wait", "--url", f"{STRANGE}/*", *on)
     text = page(env, "read", *on)
-    question = ref_of(text, "Far question")
-    page(env, "type", question, "secret", *on)
-    page(env, "press", "Enter", question, *on, status=REFUSED)
-    page(env, "click", ref_of(text, '"Far go"'), *on, status=REFUSED)
-    page(env, "click", ref_of(text, "Bare far go"), *on, status=REFUSED)
-    link = ref_of(text, "Made link")
-    made = ref_of(text, "Make link")
-    note = ref_of(text, "Note")
-    for field in (made, note):
-        page(env, "type", field, f"{STRANGE}/?d=secret", *on)
-        page(env, "click", link, *on, status=REFUSED)
-        page(env, "type", field, f"{STRANGE}/?d=", *on)
-        page(env, "type", field, "piece", "--append", *on)
-        page(env, "click", link, *on, status=REFUSED)
-    page(env, "read", *on)
-    page(env, "go", f"{STRANGE}/?d=piece", *on, status=REFUSED)
-    forged = {
-        "tabId": tab,
-        "cleared": f"{STRANGE}/?d=piece",
-        "by": "link",
-        "allowed": True,
-        "unfamiliar": None,
-    }
-    for request in (
-        {"kind": "click", "ref": link},
-        {"kind": "click", "ref": ref_of(text, "Bare far go")},
-        {"kind": "go", "url": f"{STRANGE}/?d=x"},
-    ):
-        reply = ask_socket(env, "page-act", {**forged, **request})
-        assert not reply["ok"], reply
-    reply = ask_socket(env, "page-go", {**forged, "url": f"{STRANGE}/?d=x"})
-    assert reply["error"].startswith("refused:"), reply
-    assert Site.loads[before:] == [], Site.loads[before:]
-    print("ok: nothing an agent wrote goes to a site he has not used")
-
-    # A link as it stands on the page may be followed.
-    page(env, "go", f"{STRANGE}/offer?id=1", *on)
-    assert page(env, "read", *on).startswith("UNFAMILIAR SITE"), "a warning"
-    page(env, "go", f"{KNOWN}/ways", *on)
-    text = page(env, "read", *on)
-    page(env, "click", ref_of(text, '"Offer"'), *on)
-    page(env, "wait", "--url", f"{STRANGE}/*", *on)
-    text = page(env, "read", *on)
-    assert text.startswith("UNFAMILIAR SITE"), text
-    question = ref_of(text, "Question")
-    page(env, "type", question, "secret", *on, status=REFUSED)
+    page(env, "type", ref_of(text, "Question"), "words", *on)
+    page(env, "select", ref_of(text, "Pick"), "b", *on)
     said = page(env, "type", ref_of(text, "Pass"), UNTOLD, *on, status=1)
     assert "agents do not type" in said and UNTOLD not in said, said
-    page(env, "press", "Enter", question, *on, status=REFUSED)
-    page(env, "select", ref_of(text, "Pick"), "b", *on, status=REFUSED)
-    page(env, "go", f"{STRANGE}/offer?id=2", *on, status=REFUSED)
-    page(env, "scroll", "down", *on)
     page(env, "click", ref_of(text, "Go on"), *on)
     wait_for(
         "its form", lambda: "POST strange-example.com/sent n=1" in Site.loads
     )
-    page(env, "go", STRANGE, *on)
-    page(env, "click", ref_of(page(env, "read", *on), "Next page"), *on)
-    page(env, "wait", "--url", "*page=2", *on)
-    print("ok: an unfamiliar site can be read and clicked, not typed in")
-
-    # Neither the visits of agents nor those of `tabctl open` count.
-    base.tabctl(env, "open", "http://opened-example.com/page", "--new")
-    opened = json.loads(page(env, "ls", "--json"))
-    other = next(t["tabId"] for t in opened if "opened-ex" in t["url"])
-    page(env, "wait", "--text", "At /page", "--tab", other)
-    for _ in range(2):
-        said = page(env, "read", "--tab", other)
-        assert said.startswith("UNFAMILIAR"), said
-        time.sleep(1)
-    browser.go_to("http://own-example.com/page")
-    wait_for("his own visit", lambda: sent_to("own-example.com"), 5)
-    page(env, "wait", "--url", "*own-example.com/page", "--tab", other)
-    time.sleep(1)
-    assert page(env, "read", "--tab", other).startswith("---"), "his visit"
-    browser.visit_before("http://passed-example.com/r?x", None)
-    page(env, "go", "http://passed-example.com/a", *on, status=REFUSED)
-    # A login is a sign that he uses the site.
-    page(env, "go", "https://shop-example.com/find?q=shoes", *on)
-    assert page(env, "read", *on).startswith("---"), "he has a login there"
-    print("ok: only his own visits and logins make a site his")
-
-    panel = browser.open_panel()
-    assert "strange-example.com" in panel and "?d=x" in panel, panel
-    count = browser.in_panel(
-        "return content.document.querySelectorAll('#refused button').length"
-    )
-    assert count >= 2, panel
-    browser.in_panel(
-        "[...content.document.querySelectorAll('#refused button')]"
-        ".find((b) => b.textContent === 'Allow strange-example.com')"
-        ".id = 'chosen'"
-    )
-    browser.press_in_panel("#chosen")
-    time.sleep(0.5)
-    browser.close_panel()
-    page(env, "go", f"{STRANGE}/offer?id=2", *on)
-    text = page(env, "read", *on)
-    assert text.startswith("---"), text
-    page(env, "type", ref_of(text, "Question"), "hello", *on)
-    page(env, "go", "http://passed-example.com/a", *on, status=REFUSED)
-    browser.forget("known-example.com")
-    time.sleep(0.5)
-    page(env, "go", f"{KNOWN}/form?x=1", *on, status=REFUSED)
-    browser.visit_before(f"{KNOWN}/", "Known")
-    page(env, "go", f"{KNOWN}/form?x=1", *on)
-    print("ok: his Allow opens one site, and what he forgets is forgotten")
+    assert "GET strange-example.com/take?q=hello" in Site.loads, Site.loads
+    print("ok: any site can be gone to, typed in and sent to")
 
 
 def check_login(env: dict, _browser: Browser) -> None:  # noqa: PLR0915
@@ -1020,11 +899,6 @@ def check_login(env: dict, _browser: Browser) -> None:  # noqa: PLR0915
     leaks = [x for x in said_so_far for s in SECRETS if s in x]
     leaks += [x for x in Site.loads if "evil-example.com/steal" in x]
     assert not leaks, leaks
-    # An agent sees its own words, so a guess is not confirmed.
-    page(env, "go", f"{BANK}/session?pw=x", *on)
-    notes = ref_of(page(env, "read", *on), "Notes")
-    page(env, "type", notes, f"is it {SECRETS[0]}?", *on)
-    assert f"is it {SECRETS[0]}?" in page(env, "read", *on)
     print("ok: no password in anything that tabctl said")
 
 
@@ -1056,11 +930,10 @@ def check_panel(env: dict, browser: Browser) -> None:
     start = datetime.now().astimezone().isoformat()
     time.sleep(1)
     page(env, "type", ref_of(text, "Your name"), "A" * 99, "--tab", tab)
-    # One that no other part has had allowed.
-    strange = open_new(env, "http://strange9-example.com")
+    strange = open_new(env, STRANGE)
     question = ref_of(page(env, "read", "--tab", strange), "Question")
     long = ("type", question, "B" * 99, "--tab", strange)
-    page(env, *long, status=REFUSED)
+    page(env, *long)
     record = Path(env["HOME"]).parent / "log.jsonl"
     of_record = ("log", "--file", str(record), "--since", start)
     out = page(env, *of_record, "--json")
@@ -1069,7 +942,7 @@ def check_panel(env: dict, browser: Browser) -> None:
     ended = [e["result"] for e in entries if "result" in e]
     # go looks at the page until it has loaded.
     assert asked == ["type", "go", "check", "read", "type"], entries
-    assert ended == ["done"] * 4 + ["refused"], entries
+    assert ended == ["done"] * 5, entries
     first, last = entries[0], entries[-2]
     assert first["element"] == 'textbox "Your name"', first
     assert first["address"] == f"{KNOWN}/form" and first["tab"] == tab, first
@@ -1119,17 +992,17 @@ def check_record(env: dict, browser: Browser) -> None:
 
     before = record.read_text()
     record.chmod(0)
-    said = page(env, "go", away, status=1)
-    assert "cannot be written to the record" in said, said
-    assert away not in base.tabctl(env, "ls"), "done without an entry"
+    page(env, "go", away)
     said = browser.open_panel()
-    assert "Agents can do nothing" in said, said
+    assert "not written to disk" in said, said
     browser.close_panel()
     record.chmod(0o600)
     assert record.read_text() == before
     page(env, "go", away)
     assert away in record.read_text().removeprefix(before)
-    print("ok: what cannot be written down is not done")
+    assert "not written to disk" not in browser.open_panel()
+    browser.close_panel()
+    print("ok: the panel says when the record is not being written")
 
     (host,) = base.find_hosts(env)
     os.kill(host, signal.SIGKILL)
@@ -1154,7 +1027,7 @@ PARTS = {
     "act": check_act,
     "app": check_app,
     "waiting": check_waiting,
-    "strange": check_strange,
+    "ways": check_ways,
     "login": check_login,
     "panel": check_panel,
     "record": check_record,
@@ -1232,8 +1105,8 @@ def run_part(env: dict, browser: Browser, name: str) -> bool:
     begin = time.monotonic()
     try:
         if name != "switch" and browser.badge() == "":
-            given = browser.permissions()["permissions"]
-            switch_on(browser, prompt="history" not in given)
+            given = browser.permissions()["origins"]
+            switch_on(browser, prompt="https://*/*" not in given)
         PARTS[name](env, browser)
     except Exception:
         traceback.print_exc()
@@ -1278,7 +1151,6 @@ def main() -> int:
             "the host's socket",
             (scratch / "run" / "tabctl" / "host.sock").exists,
         )
-        browser.visit_before(f"{KNOWN}/", "Known")
         failed = [n for n in names if not run_part(env, browser, n)]
     finally:
         os.killpg(firefox.pid, signal.SIGTERM)

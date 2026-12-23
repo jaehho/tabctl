@@ -8,7 +8,6 @@ from unittest import mock
 from tabctl.cli import main
 from tabctl.client import TabctlError
 from tabctl.page import (
-    REFUSED_STATUS,
     clean_text,
     cut_text,
     fence_text,
@@ -86,29 +85,6 @@ class PageText(unittest.TestCase):
 
 
 class Commands(unittest.TestCase):
-    def test_a_refusal_has_its_own_status(self):
-        def refuse(_path, _command, _args):
-            raise TabctlError("refused: x.example is not a site\x1b[2J")
-
-        code, out, err, _ = run(
-            ["page", "type", "e3", "hi", "--tab", "1"], refuse
-        )
-        self.assertEqual((code, out), (REFUSED_STATUS, ""))
-        self.assertIn("refused: x.example is not a site [2J", err)
-
-    def test_an_unfamiliar_site_is_named_before_its_text(self):
-        page = {
-            "tabId": 1,
-            "url": "https://x.example/",
-            "title": "X",
-            "loading": False,
-            "lines": [],
-        }
-        for site, starts in (("x.example", "UNFAMILIAR"), (None, "---")):
-            reply = {**page, "unfamiliar": site}
-            _, out, _, _ = run(["page", "read", "--tab", "1"], reply)
-            self.assertTrue(out.startswith(starts), out)
-
     def test_enter_is_not_pressed_when_the_text_was_not_taken(self):
         def refuse(_path, _command, args):
             if args["kind"] == "type":
