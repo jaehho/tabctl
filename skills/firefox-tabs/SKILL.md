@@ -13,7 +13,7 @@ tabctl page go URL                      # in a new background tab, whose ID it p
 tabctl page read --tab 12 --controls    # what can be clicked or filled in, with references like [e7]
 tabctl page read --tab 12               # the whole page as text; pipe it through grep when it is long
 tabctl page click e7 --tab 12
-tabctl page type e9 'text' --tab 12     # replaces what the field holds; --append, --enter
+tabctl page type e9 'text' --tab 12     # replaces what the field holds; --append, --enter; '-x' as: type e9 --tab 12 -- '-x'
 tabctl page select e4 'Choice' --tab 12
 tabctl page press Escape --tab 12       # or an arrow, or Enter e9
 tabctl page scroll down --tab 12        # up, top, bottom, or: here e7
