@@ -544,7 +544,8 @@ globalThis.tabctlPage ??= (() => {
       states.push(`takes ${FORMS[element.type]}`);
     }
     if (isFileChooser(element)) {
-      states.push(element.multiple ? "takes files" : "takes a file");
+      const many = element.multiple ? "takes files" : "takes a file";
+      states.push(element.webkitdirectory ? "takes a folder" : many);
     }
     return states;
   }
@@ -596,16 +597,17 @@ globalThis.tabctlPage ??= (() => {
 
     // Pages mostly hide their file choosers behind a button of their own.
     function addHiddenChoosers(node, depth) {
-      for (const each of [node, ...node.querySelectorAll("input[type=file]")]) {
-        if (isFileChooser(each)) {
-          flush(depth);
-          const role = roleOf(each);
-          const states = [...statesOf(each, role), UNSEEN];
-          const line = { depth, role, name: nameOf(each, role), states };
-          line.ref = refOf(each);
-          addDetails(line, each, role);
-          lines.push(line);
-        }
+      const inside = [node, ...placesIn(node)].flatMap((place) => [
+        ...(place.document ?? place).querySelectorAll("input[type=file]"),
+      ]);
+      for (const each of isFileChooser(node) ? [node] : inside) {
+        flush(depth);
+        const role = roleOf(each);
+        const states = [...statesOf(each, role), UNSEEN];
+        const line = { depth, role, name: nameOf(each, role), states };
+        line.ref = refOf(each);
+        addDetails(line, each, role);
+        lines.push(line);
       }
     }
 
@@ -1381,12 +1383,20 @@ globalThis.tabctlPage ??= (() => {
     if (count > 1 && !chooser.multiple) {
       return { error: `${describe(chooser)} takes one file` };
     }
-    const given = await browser.runtime.sendMessage({ takeFiles: upload });
+    const given = await browser.runtime.sendMessage({ takeFiles: { upload, count } });
+    if (!given) {
+      return { error: "the files did not arrive whole: upload them again" };
+    }
     const view = chooser.ownerDocument.defaultView;
     const chosen = new view.DataTransfer();
     for (const { data, name, ...how } of given) {
       // Made by the page's own window, so that the page may read it.
       chosen.items.add(new view.File([data], name, how));
+    }
+    // If the page is left from here on, agents.js takes the upload for done.
+    await browser.runtime.sendMessage({ filesArrived: upload });
+    if (!chooser.isConnected) {
+      return { error: "the page has just changed: read it again" };
     }
     await watching(chooser, () => {
       chooser.files = chosen.files;

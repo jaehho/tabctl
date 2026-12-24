@@ -95,6 +95,7 @@ function switchOff() {
   isOn = false;
   switchedAt = 0;
   worked.clear();
+  uploads.clear();
   filled.length = 0;
   browser.webRequest?.onAuthRequired.removeListener(turnAway);
   vault = { state: "off" };
@@ -338,6 +339,10 @@ browser.runtime.onMessage.addListener((message, sender) => {
   }
   if (sender.tab && message?.takeFiles) {
     return takeFiles(message.takeFiles);
+  }
+  if (sender.tab && message?.filesArrived) {
+    uploads.get(message.filesArrived).arrived = true;
+    return Promise.resolve();
   }
   const panel = browser.runtime.getURL("panel.html");
   if (sender.tab || !sender.url?.startsWith(panel)) {
@@ -632,6 +637,9 @@ async function actOnPage({ tabId, ...request }, record) {
   return alone(opened, async () => {
     const { kind, key = "", ref = "" } = request;
     const { result } = await callPage(opened, "act", request);
+    if (!result && kind === "upload" && !uploads.get(request.upload)?.arrived) {
+      throw new Error("the page was left before it got the files: read it again");
+    }
     // Only a page that was unloaded gives no result, so the act was done.
     const done = `did: ${kind} ${key || ref}, and the tab left the page`;
     const { opens, element, around, effect, to, ...told } = result ?? {
@@ -689,35 +697,43 @@ async function goTo({ tabId = null, url }, record) {
 
 // --- Files ---
 
-// What an agent is about to upload, by the number its command made up: the
-// files' names, types and bytes, which come in parts, since Firefox takes a
-// message of at most 1 MiB from a host.
+// What an agent is about to upload, by the number its command made up:
+// {files, timer, arrived}. The files' bytes come in parts, since Firefox takes
+// a message of at most 1 MiB from a host.
 const uploads = new Map();
 // Longer than a command waits for the user to be done in the page.
 const UPLOAD_KEPT_MS = 60000;
 
-function takePart({ upload, file, name, type, lastModified, part }) {
-  requireOn();
+function takePart({ upload, file, part, ...about }) {
+  if (!isOn) {
+    // The upload that follows is refused, and recorded.
+    return;
+  }
   if (!uploads.has(upload)) {
     uploads.set(upload, { files: [], timer: null });
   }
   const held = uploads.get(upload);
   clearTimeout(held.timer);
   held.timer = setTimeout(() => uploads.delete(upload), UPLOAD_KEPT_MS);
-  held.files[file] ??= { name, type, lastModified, parts: [] };
+  held.files[file] ??= { ...about, parts: [] };
   held.files[file].parts.push(Uint8Array.fromBase64(part));
 }
 
-async function takeFiles(upload) {
-  const { files, timer } = uploads.get(upload);
-  clearTimeout(timer);
-  uploads.delete(upload);
-  return Promise.all(
-    files.map(async ({ parts, ...file }) => ({
-      ...file,
+// The files of an upload, whose bytes are not kept any longer, or null when
+// some are missing: a command that was held up sends the rest too late.
+async function takeFiles({ upload, count }) {
+  const held = uploads.get(upload);
+  const files = Array.from({ length: count }, (_, i) => held?.files[i]);
+  if (held) {
+    held.files = [];
+  }
+  const whole = await Promise.all(
+    files.map(async ({ parts, ...about } = { parts: [] }) => ({
+      ...about,
       data: await new Blob(parts).arrayBuffer(),
     })),
   );
+  return whole.every(({ size, data }) => data.byteLength === size) ? whole : null;
 }
 
 // --- Logging in ---

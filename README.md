@@ -97,6 +97,7 @@ tabctl page read --tab 12                  # the page as text, with a reference 
 tabctl page click e7 --tab 12
 tabctl page type e9 'some text' --tab 12   # --append adds to what is there, --enter presses Enter after it
 tabctl page select e4 'Green' --tab 12
+tabctl page upload e5 cv.pdf --tab 12      # gives files to the page's file chooser
 tabctl page press Escape --tab 12          # Escape, Enter and the arrows
 tabctl page scroll down --tab 12           # up, top, bottom, or here e7
 tabctl page login --tab 12                 # with what Bitwarden has saved for that page
@@ -114,7 +115,7 @@ A login is filled in only on an `https` page whose host and port are exactly tho
 
 #### The record
 
-Each `tabctl page` command is written down before it is done, and again with how it ended: the time, the session and process it came from, the tab, the address, the control and the result. What was typed is cut to 40 characters, and no page text, password, code or card number that was typed in a card field is in it. `tabctl page log` prints the last day, `--since` and `--until` another time, and `--json` the entries as they are in the file, `/var/log/tabctl/NAME.jsonl`. The button's panel shows the same in short: forms sent, buttons pressed and logins each on a line, and what came between them on one.
+Each `tabctl page` command is written down before it is done, and again with how it ended: the time, the session and process it came from, the tab, the address, the control and the result. Uploaded files are named with their folders. What was typed is cut to 40 characters, and no page text, password, code or card number that was typed in a card field is in it. `tabctl page log` prints the last day, `--since` and `--until` another time, and `--json` the entries as they are in the file, `/var/log/tabctl/NAME.jsonl`. The button's panel shows the same in short: forms sent, buttons pressed, files uploaded and logins each on a line, and what came between them on one.
 
 The file has to be made once, by root. Until then agents work all the same, and the panel says that nothing is written to disk:
 

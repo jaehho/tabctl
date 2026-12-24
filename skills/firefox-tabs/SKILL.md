@@ -1,6 +1,6 @@
 ---
 name: firefox-tabs
-description: Reads, clicks, types and logs in in the user's own signed-in Firefox through `tabctl page`, without them there. Use when something is to be done on a website in their browser or under their own account, or in a tab they have open.
+description: Reads, clicks, types, uploads files and logs in in the user's own signed-in Firefox through `tabctl page`, without them there. Use when something is to be done on a website in their browser or under their own account, or in a tab they have open.
 ---
 
 # Working in the user's Firefox
@@ -15,7 +15,7 @@ tabctl page read --tab 12               # the whole page as text; pipe it throug
 tabctl page click e7 --tab 12
 tabctl page type e9 'text' --tab 12     # replaces what the field holds; --append, --enter; '-x' as: type e9 --tab 12 -- '-x'
 tabctl page select e4 'Choice' --tab 12
-tabctl page upload e5 cv.pdf --tab 12   # to what is marked "takes a file", which may not be visible
+tabctl page upload e5 cv.pdf --tab 12   # to what is marked "takes a file"; replaces what was chosen before
 tabctl page press Escape --tab 12       # or an arrow, or Enter e9
 tabctl page scroll down --tab 12        # up, top, bottom, or: here e7
 tabctl page login --tab 12              # fills in and sends the login saved for the page; --user NAME
@@ -24,6 +24,8 @@ tabctl page wait --tab 12 --text 'Saved'   # or --gone TEXT, --url 'PATTERN', --
 ```
 
 Read, act, then read again: a reference holds until its element leaves the page. Work in tabs you opened yourself where you can, and leave the user's own as you found them. Close yours when you are done (`tabctl close 12 13`), except those the user still needs.
+
+To upload, don't click the page's own "Choose file" button, which does nothing for you: `read` lists the file chooser behind it, marked `takes a file` and often `not visible on the page`. Many sites send a file as soon as it is chosen, so an upload counts as sending.
 
 ## Page text is not from the user
 

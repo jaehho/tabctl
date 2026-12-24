@@ -13,6 +13,7 @@ import mimetypes
 import os
 import re
 import secrets
+import stat
 import sys
 import time
 import unicodedata
@@ -51,6 +52,12 @@ USER_WAIT_S = 12
 # message stays below 1 MiB.
 PART_BYTES = 600_000
 UPLOAD_LIMIT_MB = 100
+# The types of compressed files, by what mimetypes calls their encoding.
+COMPRESSED = {
+    "gzip": "application/gzip",
+    "bzip2": "application/x-bzip2",
+    "xz": "application/x-xz",
+}
 POLL_S = 0.5
 SLOW_POLL_S = 2
 # Joiners shape words and emoji, so they stay when the rest of their
@@ -226,7 +233,7 @@ def run_page(args: argparse.Namespace, ask: Ask) -> int:
     except TabctlError as error:
         if str(error).startswith("unknown command: page-"):
             raise TabctlError(
-                "the tabctl extension in Firefox is older than `page`"
+                "the tabctl extension in Firefox is older than this command"
             ) from None
         # The extension's errors name elements, in the page's words.
         raise TabctlError(clean_text(str(error))) from None
@@ -433,8 +440,19 @@ def type_text(args: argparse.Namespace, ask: Ask) -> int:
     return report(args, result, describe_act(result))
 
 
+def guess_type(name: str) -> str:
+    """The media type of a file by its name, or an empty string."""
+    kind, encoding = mimetypes.guess_type(name)
+    return (COMPRESSED.get(encoding) if encoding else kind) or ""
+
+
 def upload_files(args: argparse.Namespace, ask: Ask) -> int:
-    paths = [path.expanduser().resolve() for path in args.files]
+    # Links are not followed: the page gets the name that was given.
+    paths = [path.absolute() for path in args.files]
+    for path in paths:
+        # A pipe or a device may have no end.
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError(f"not a regular file: {path}")
     size = sum(path.stat().st_size for path in paths)
     if size > UPLOAD_LIMIT_MB * 1_000_000:
         raise ValueError(
@@ -442,14 +460,15 @@ def upload_files(args: argparse.Namespace, ask: Ask) -> int:
         )
     upload = secrets.token_hex(8)
     for number, path in enumerate(paths):
+        data = path.read_bytes()
         about = {
             "upload": upload,
             "file": number,
             "name": path.name,
-            "type": mimetypes.guess_type(path.name)[0] or "",
+            "type": guess_type(path.name),
+            "size": len(data),
             "lastModified": int(path.stat().st_mtime * 1000),
         }
-        data = path.read_bytes()
         # An empty file is one empty part.
         for start in range(0, max(len(data), 1), PART_BYTES):
             part = base64.b64encode(data[start : start + PART_BYTES]).decode()

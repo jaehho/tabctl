@@ -251,10 +251,15 @@ UPLOAD_PAGE = """<!doctype html><title>Upload</title>
 <button onclick="cv.click()">Choose your CV</button>
 <div style="display: none"><input type="file" id="cv" aria-label="CV"></div>
 <label>Photos <input type="file" id="photos" multiple hidden></label>
+<input type="file" aria-label="Folder" webkitdirectory>
+<my-chooser hidden></my-chooser>
 <form action="/uploaded" method="post" enctype="multipart/form-data">
 <input type="file" name="plain" aria-label="Plain" required>
 <button>Send it</button></form><p id="log"></p>
 <script>
+const own = document.querySelector("my-chooser");
+own.attachShadow({ mode: "closed" }).innerHTML =
+  '<input type="file" aria-label="Inside">';
 for (const input of [cv, photos]) {
   input.onchange = async () => {
     const all = [...input.files];
@@ -968,6 +973,8 @@ def check_upload(env: dict, browser: Browser) -> None:
     for name, data in files.items():
         (folder / name).write_bytes(data)
     paths = [folder / name for name in files]
+    link = folder / "link.pdf"
+    link.symlink_to(paths[0])
 
     def told(path: Path, kind: str) -> str:
         total = 7
@@ -995,7 +1002,10 @@ def check_upload(env: dict, browser: Browser) -> None:
     said = page(env, "upload", send, paths[0], *on, status=1)
     assert "takes no files" in said, said
     page(env, "upload", plain, folder / "none", *on, status=1)
-    page(env, "upload", plain, folder, *on, status=1)
+    said = page(env, "upload", ref_of(text, "Folder"), link, *on, status=1)
+    assert "takes a folder" in said, said
+    said = page(env, "upload", ref_of(text, "Inside"), link, *on)
+    assert "gave link.pdf to" in said, said
     page(env, "upload", plain, paths[0], *on)
     page(env, "click", send, *on)
     page(env, "wait", "--url", "*/uploaded", *on)

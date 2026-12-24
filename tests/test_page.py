@@ -1,8 +1,11 @@
 """What `tabctl page` makes of a page's text, which is untrusted."""
 
 import io
+import os
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest import mock
 
 from tabctl.cli import main
@@ -13,6 +16,7 @@ from tabctl.page import (
     fence_text,
     format_line,
     format_outline,
+    guess_type,
 )
 
 
@@ -103,7 +107,30 @@ class Commands(unittest.TestCase):
 
         code, _, err, _ = run(["page", "ls"], old)
         self.assertEqual(code, 1)
-        self.assertIn("older than `page`", err)
+        self.assertIn("older than this command", err)
+
+    def test_an_upload_that_cannot_be_read_to_an_end_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            pipe = Path(folder) / "pipe"
+            os.mkfifo(pipe)
+            for path in (pipe, Path("/dev/zero"), Path(folder)):
+                with self.subTest(path=path):
+                    code, _, err, asked = run(
+                        ["page", "upload", "e1", str(path), "--tab", "1"], {}
+                    )
+                    self.assertEqual(code, 1)
+                    self.assertIn("not a regular file", err)
+                    asked.assert_not_called()
+
+    def test_a_compressed_file_is_not_what_it_holds(self):
+        for name, kind in (
+            ("cv.pdf", "application/pdf"),
+            ("data.csv.gz", "application/gzip"),
+            ("x.tar.xz", "application/x-xz"),
+            ("x.unheard-of", ""),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(guess_type(name), kind)
 
 
 if __name__ == "__main__":
