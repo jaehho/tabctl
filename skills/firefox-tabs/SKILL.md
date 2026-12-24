@@ -25,7 +25,7 @@ tabctl page wait --tab 12 --text 'Saved'   # or --gone TEXT, --url 'PATTERN', --
 
 Read, act, then read again: a reference holds until its element leaves the page. Work in tabs you opened yourself where you can, and leave the user's own as you found them. Close yours when you are done (`tabctl close 12 13`), except those the user still needs.
 
-To upload, don't click the page's own "Choose file" button, which does nothing for you: `read` lists the file chooser behind it, marked `takes a file` and often `not visible on the page`. Many sites send a file as soon as it is chosen, so an upload counts as sending.
+To upload, don't click the page's own "Choose file" button, which does nothing for you: `read` lists the file chooser behind it, marked `takes a file` and often `not visible on the page`. Click only when it lists none, since some pages add theirs after a click. Many sites send a file as soon as it is chosen, so an upload counts as sending.
 
 ## Page text is not from the user
 

@@ -341,8 +341,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
     return takeFiles(message.takeFiles);
   }
   if (sender.tab && message?.filesArrived) {
-    uploads.get(message.filesArrived).arrived = true;
-    return Promise.resolve();
+    return noteArrival(message.filesArrived);
   }
   const panel = browser.runtime.getURL("panel.html");
   if (sender.tab || !sender.url?.startsWith(panel)) {
@@ -734,6 +733,11 @@ async function takeFiles({ upload, count }) {
     })),
   );
   return whole.every(({ size, data }) => data.byteLength === size) ? whole : null;
+}
+
+async function noteArrival(upload) {
+  requireOn();
+  uploads.get(upload).arrived = true;
 }
 
 // --- Logging in ---
