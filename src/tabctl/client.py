@@ -59,9 +59,7 @@ def warn_of_effect(command: str) -> str:
     """What to add when the answer to command is missing."""
     if command not in ACTING:
         return ""
-    return (
-        ". The action may have been done: read the page before trying again"
-    )
+    return ". The action may have been done: read the page before trying again"
 
 
 def send_request(
