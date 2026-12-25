@@ -351,7 +351,8 @@ I agree to <a href="/second">all of the very long terms of use</a></label>
 EDITOR_PAGE = """<!doctype html><title>Letter</title>
 <div contenteditable aria-label="Letter">Dear</div><script>
 const letter = document.querySelector("div");
-letter.onfocus = () => {
+document.onselectionchange = () => {
+  document.onselectionchange = null;
   if (location.search === "?leaves") location = "/second";
   const end = Date.now() + (location.search === "?stuck" ? 4500 : 0);
   while (Date.now() < end);
