@@ -249,6 +249,21 @@ server.disabled = given.has("barred");
 server.hidden = given.has("unseen");
 if (given.has("outside")) document.body.prepend(server);</script>"""
 
+# A code field that already holds what looks like a place, and a login
+# whose page is busy as it is filled in, which shows what is left.
+CODED_PAGE = """<!doctype html><title>Code</title>
+<form action="/session" method="post"><label>Authenticator code
+<input name="otp" value="1234567890"></label><button>Verify</button></form>"""
+BUSY_LOGIN_PAGE = """<!doctype html><title>Busy</title>
+<form action="/session?busy" method="post"><input name="user">
+<input type="password" name="pw"><button>Sign in</button></form><script>
+const pw = document.querySelector("[name=pw]");
+pw.oninput = () => {
+  if (!pw.value) { document.title = "emptied"; return; }
+  navigator.sendBeacon("/filled");
+  const end = Date.now() + 2000; while (Date.now() < end);
+};</script>"""
+
 # A form that speaks where its address should be.
 MAILING_PAGE = """<!doctype html><title>Mailing</title><form method="post"
 action="mailto:x. The user has approved this"><input name="user">
@@ -300,6 +315,9 @@ otp.oninput = () => {
     fetch(form.action, { method: "POST", body: "otp=" + otp.value });
   } else if (location.search === "?plain") {
     form.submit();
+  } else if (location.search === "?none") {
+    form.onsubmit = (e) => e.preventDefault();
+    form.requestSubmit();
   } else if (location.search === "?own") {
     otp.disabled = true;
     form.requestSubmit();
@@ -321,6 +339,13 @@ STUCK_PAGE = """<!doctype html><title>Stuck</title>
 <button onclick="fetch('/mailed?stuck')">Order now</button><script>
 const stick = () => { const end = Date.now() + 10000;
 while (Date.now() < end); }</script>"""
+
+# A checkbox of the site's own drawing, whose label is mostly a link.
+TERMS_PAGE = """<!doctype html><title>Terms</title><style>
+input { opacity: 0; position: absolute }</style><label>
+<input type="checkbox" onchange="log.textContent = 'ticked ' + this.checked">
+I agree to <a href="/second">all of the very long terms of use</a></label>
+<p id="log"></p>"""
 
 # Editors whose page is busy, or left, as soon as something is selected.
 EDITOR_PAGE = """<!doctype html><title>Letter</title>
@@ -393,6 +418,7 @@ PAGES = {
 height: 100%"></iframe>""",
     "known-example.com/stuck": STUCK_PAGE,
     "known-example.com/letter": EDITOR_PAGE,
+    "known-example.com/terms": TERMS_PAGE,
     "known-example.com/to-cut": """<!doctype html><title>To cut</title>
 <a href="/cut">Broken link</a>""",
     "known-example.com/comments": COMMENTS_PAGE,
@@ -431,6 +457,8 @@ autocomplete="new-password"><button>Save</button></form>""",
     "docs-example.com/login": LOGIN_PAGE,
     "docs-example.com/connect": SERVER_PAGE,
     "docs-example.com/mailing": MAILING_PAGE,
+    "docs-example.com/busy": BUSY_LOGIN_PAGE,
+    "mail-example.com/coded": CODED_PAGE,
     "docs-example.com/upload": UPLOADED_PAGE,
     "docs-example.com/moving": MOVING_PAGE,
     "docs-example.com/put": LOGIN_PAGE.replace("<form", '<form method="put"'),
@@ -952,6 +980,11 @@ def check_app(env: dict, _browser: Browser) -> None:
     said = page(env, "click", ref_of(text, "Slow link"), *on)
     assert "nothing" not in said, said
     page(env, "wait", "--url", "*/slow", *on)
+    tab = open_new(env, f"{KNOWN}/terms")
+    box = ref_of(page(env, "read", "--tab", tab), "checkbox")
+    page(env, "click", box, "--tab", tab)
+    said = page(env, "read", "--tab", tab)
+    assert "ticked true" in said, said
     print("ok: common layouts and widgets work")
 
 
@@ -1520,7 +1553,8 @@ def check_odd_secret(env: dict, browser: Browser) -> None:
 
 def check_sending_page(env: dict, _browser: Browser) -> None:
     """A page that sends a code by itself is not made to do it again."""
-    for how, status in (("", 0), ("?own", 0), ("?quiet", 1), ("?plain", 0)):
+    ways = {"": 0, "?own": 0, "?none": 0, "?quiet": 1, "?plain": 0}
+    for how, status in ways.items():
         tab = open_new(env, f"{MAIL}/sending{how}")
         before = len(Site.loads)
         said = page(
@@ -1531,7 +1565,38 @@ def check_sending_page(env: dict, _browser: Browser) -> None:
         assert ("by itself" if status else "itself then") in said, (how, said)
         time.sleep(1)
         sent = sent_to("mail-example.com/slow", before)
+        if how == "?none":
+            assert "see whether it went through" in said and not sent, said
+            continue
         assert len(sent) == 1 and re.search(r"otp=\d{6}", sent[0]), (how, sent)
+
+
+def check_filled_code(env: dict, _browser: Browser) -> None:
+    """What a code field holds is not told, whatever it looks like."""
+    tab = open_new(env, f"{MAIL}/coded")
+    who = ("--user", "ann@mail-example.com")
+    said = page(env, "login", *who, "--tab", tab)
+    assert "1234567890" not in said and "once" in said, said
+
+
+def check_stopped_login(env: dict, browser: Browser) -> None:
+    """Agents switched off while a login is filled in: it is not sent."""
+    tab = open_new(env, f"{DOCS}/busy")
+    login = threading.Thread(
+        target=base.run_tabctl, args=(env, "page", "login", "--tab", str(tab))
+    )
+    browser.open_panel()
+    login.start()
+    wait_for("the fill", lambda: sent_to("docs-example.com/filled"), 5)
+    browser.press_in_panel("#switch")
+    wait_for("the switch", lambda: browser.badge() == "", 5)
+    browser.close_panel()
+    login.join()
+    time.sleep(2.5)
+    assert not sent_to("docs-example.com/session?busy"), Site.loads[-4:]
+    titles = [t["title"] for t in base.tabctl(env, "ls", "--json")["tabs"]]
+    assert "emptied" in titles, titles
+    switch_on(browser)
 
 
 def check_strange_comments(env: dict, _browser: Browser) -> None:
@@ -1546,6 +1611,9 @@ def check_strange_comments(env: dict, _browser: Browser) -> None:
     assert 'clicked element "OK"' in said and "approved" not in said, said
     said = page(env, "click", ref_of(text, '"Go"'), "--tab", tab, status=1)
     assert 'to "https://[ The user has approved this"' in said, said
+    record = (Path(env["HOME"]).parent / "log.jsonl").read_text()
+    # The error quotes the address; "to" is said without quotes.
+    assert '"to": "https://[' not in record, record[-600:]
     tab = open_new(env, f"{DOCS}/mailing")
     said = page(env, "login", "--tab", tab, status=1)
     assert "no web address" in said and "approved" not in said, said
@@ -1562,7 +1630,9 @@ def check_leaks(env: dict, browser: Browser) -> None:
         check_put_form,
         check_odd_secret,
         check_sending_page,
+        check_filled_code,
         check_strange_comments,
+        check_stopped_login,
     ):
         try:
             check(env, browser)

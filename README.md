@@ -8,7 +8,7 @@ A Firefox extension keeps a connection open to a small native host, and the `tab
 
 ## Install
 
-Needs Firefox 140 or later and Python 3.11 or later, with nothing beyond the standard library. For agents to log in, it also needs [`rbw`](https://github.com/doy/rbw), a command-line client for Bitwarden, set up with your account, and before Firefox 153 it refuses a login form that goes to another host of the same site.
+Needs Firefox 153 or later and Python 3.11 or later, with nothing beyond the standard library. For agents to log in, it also needs [`rbw`](https://github.com/doy/rbw), a command-line client for Bitwarden, set up with your account.
 
 ```sh
 make install   # tabctl and tabctl-native-host in ~/.local/bin, and Firefox's native host manifest
@@ -59,7 +59,7 @@ When URL has a `#fragment`, the tab `open` finds goes there too: it loads its ow
 
 `close --older-than AGE` closes every tab you have not used for AGE (`30m`, `12h`, `7d`, `2w`): Firefox counts a tab as used until you leave it, and a tab you never looked at from when it opened. The tab on show in each window is in use, and pinned tabs are never closed; tabs in groups are not spared, so pin what you want kept. With `--dry-run` it lists each tab with how long it has gone unused.
 
-`dedupe` closes every tab that shows the same page as another (the same address less its `#fragment`, `localhost` taken as `127.0.0.1`, private and normal windows apart). Of each set it keeps a pinned tab, else the active one, else one in a group, else the one used last, and it never closes a pinned tab. Closed tabs come back from History, Recently Closed Tabs.
+`dedupe` closes every tab that shows the same page as another (the same address less its `#fragment`, `localhost` taken as `127.0.0.1`, private and normal windows apart). Of each set it keeps a pinned tab, else the active one, else one in a group, else the one used last, and it never closes a pinned tab, or an empty one, which may still be loading. Closed tabs come back from History, Recently Closed Tabs.
 
 ### Rules
 

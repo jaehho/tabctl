@@ -432,11 +432,14 @@ def type_text(args: argparse.Namespace, ask: Ask) -> int:
     typed = {"ref": args.ref, "text": args.text, "append": args.append}
     if not args.enter:
         return act_on_page(args, ask, **typed)
-    act(ask, {"tabId": args.tab, "kind": "type", **typed})
-    result = act(
-        ask,
-        {"tabId": args.tab, "kind": "press", "key": "Enter", "ref": args.ref},
-    )
+    first = act(ask, {"tabId": args.tab, "kind": "type", **typed})
+    enter = {"kind": "press", "key": "Enter", "ref": args.ref}
+    try:
+        result = act(ask, {"tabId": args.tab, **enter})
+    except TabctlError as error:
+        raise TabctlError(f"typed; then Enter: {error}") from None
+    # What the field took may differ from what was typed.
+    result["reads"] = first.get("reads")
     return report(args, result, describe_act(result))
 
 
@@ -565,12 +568,13 @@ def wait_for_page(args: argparse.Namespace, ask: Ask) -> int:
     def done(now: dict) -> bool:
         if args.url is not None:
             return fnmatchcase(now["url"], args.url)
+        # A tab that is empty or not loaded has no page to look in yet.
+        if args.text is not None:
+            return now.get("found", False)
+        if args.gone is not None:
+            return now.get("isRead", False) and not now["found"]
         if not now["access"]:
             return not now["loading"]
-        if args.text is not None:
-            return now["found"]
-        if args.gone is not None:
-            return now["isRead"] and not now["found"]
         # It has changed since it was read, and has stopped changing.
         return not now["loading"] and now["changed"] and now["still"]
 

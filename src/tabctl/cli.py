@@ -312,8 +312,33 @@ def close_tabs(args: argparse.Namespace, ask) -> int:
         raise ValueError("close takes tab ids or --older-than AGE")
     if args.dry_run or args.json:
         raise ValueError("--dry-run and --json go with --older-than")
-    ask("close", {"tabIds": args.tab_ids})
+    _, problem = close_and_look(ask, args.tab_ids)
+    if problem:
+        raise TabctlError(problem)
     return 0
+
+
+def close_and_look(ask, tab_ids: list[int]) -> tuple[set[int], str]:
+    """Close tabs; those that are gone, and what went wrong if it did.
+
+    Where a page has something unsaved, Firefox asks the user, and does
+    not answer before they do.
+    """
+    if not tab_ids:
+        return set(), ""
+    said = []
+    try:
+        ask("close", {"tabIds": tab_ids})
+    except TabctlError as error:
+        said.append(str(error))
+    shown = {t.id for t in parse_listing(ask("list", {})).tabs}
+    kept = sorted(shown & set(tab_ids))
+    if kept:
+        said.append(
+            f"still open: {', '.join(map(str, kept))} (where something may be "
+            "unsaved, Firefox asks the user first)"
+        )
+    return set(tab_ids) - shown, "; ".join(said)
 
 
 def close_stale(args: argparse.Namespace, ask) -> int:
@@ -321,8 +346,10 @@ def close_stale(args: argparse.Namespace, ask) -> int:
     listing = parse_listing(ask("list", {}))
     now_ms = time.time_ns() // 1_000_000
     stale = find_stale_tabs(listing, cutoff_ms=now_ms - age_s * 1000)
-    if stale and not args.dry_run:
-        ask("close", {"tabIds": [t.id for t in stale]})
+    problem = ""
+    if not args.dry_run:
+        gone, problem = close_and_look(ask, [t.id for t in stale])
+        stale = [t for t in stale if t.id in gone]
     lines = [
         f"close {t.id:>4} "
         f"(unused {format_age((now_ms - t.last_accessed) / 1000)}) "
@@ -335,16 +362,21 @@ def close_stale(args: argparse.Namespace, ask) -> int:
             {"tabId": t.id, "lastAccessed": t.last_accessed} for t in stale
         ],
     }
-    nothing = f"no tab unused for {args.older_than}"
-    emit(args, record, "\n".join(lines) if lines else nothing)
+    if not stale and not problem:
+        lines = [f"no tab unused for {args.older_than}"]
+    emit(args, record, "\n".join(lines))
+    if problem:
+        raise TabctlError(problem)
     return 0
 
 
 def close_duplicates(args: argparse.Namespace, ask) -> int:
     listing = parse_listing(ask("list", {}))
     closures = plan_closures(listing)
-    if closures and not args.dry_run:
-        ask("close", {"tabIds": [c.tab_id for c in closures]})
+    problem = ""
+    if not args.dry_run:
+        gone, problem = close_and_look(ask, [c.tab_id for c in closures])
+        closures = [c for c in closures if c.tab_id in gone]
     tabs = {t.id: t for t in listing.tabs}
     lines = [
         f"close {c.tab_id:>4} (keeping {c.kept_id}) "
@@ -357,7 +389,11 @@ def close_duplicates(args: argparse.Namespace, ask) -> int:
             {"tabId": c.tab_id, "keptId": c.kept_id} for c in closures
         ],
     }
-    emit(args, record, "\n".join(lines) if lines else "no duplicates")
+    if not closures and not problem:
+        lines = ["no duplicates"]
+    emit(args, record, "\n".join(lines))
+    if problem:
+        raise TabctlError(problem)
     return 0
 
 

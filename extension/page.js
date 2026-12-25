@@ -1016,6 +1016,9 @@ globalThis.tabctlPage ??= (() => {
     return centred.covered ? pressPointAt(element, "center", true) : centred;
   }
 
+  // What takes a click for itself, inside a label too.
+  const OWN_CLICK = "a[href], button, input, select, textarea";
+
   function pressPointAt(element, block, byLabel) {
     let target = element;
     const label = element.labels?.[0];
@@ -1046,7 +1049,10 @@ globalThis.tabctlPage ??= (() => {
           `${describe(hit.closest("button, a[href], [role]") ?? hit)}: close or move that first`,
       };
     }
-    return { target: isIt ? hit : target, x, y };
+    // Such as a link to the terms: a click on the label itself ticks the box.
+    const inner = target === label && isIt && hit.closest(OWN_CLICK);
+    const isOther = inner && inner !== element && contains(label, inner);
+    return { target: isIt && !isOther ? hit : target, x, y };
   }
 
   function press({ target, x, y }) {

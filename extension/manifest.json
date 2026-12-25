@@ -7,7 +7,7 @@
     "gecko": {
       "id": "tabctl@jaeho.dev",
       "update_url": "https://raw.githubusercontent.com/jaehho/tabctl/main/updates.json",
-      "strict_min_version": "140.0",
+      "strict_min_version": "153.0",
       "data_collection_permissions": {
         "required": ["none"],
         "optional": ["websiteContent"]

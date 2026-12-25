@@ -263,12 +263,16 @@ async function describeRequest(command, args) {
   return record;
 }
 
+// Any other address than one of the web is in the page's own words.
+const goalOf = (to) =>
+  !to || webOriginOf(to) ? to : (URL.parse(to)?.protocol ?? "no known address");
+
 const toEntry = ({ command, tabId, address, to, element, key, text, files }) =>
   compact({
     command: clean(command),
     tab: tabId,
     address: clean(address, ADDRESS_LIMIT),
-    to: clean(to, ADDRESS_LIMIT),
+    to: clean(goalOf(to), ADDRESS_LIMIT),
     element: clean(element),
     key: clean(key),
     text: clean(text, TYPED_LIMIT),
