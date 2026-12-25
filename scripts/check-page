@@ -1260,8 +1260,7 @@ def check_sure(env: dict, browser: Browser) -> None:
     editors = {"stuck": "may have been done", "leaves": "perhaps before"}
     for how, told in editors.items():
         tab = open_new(env, f"{KNOWN}/letter?{how}")
-        text = page(env, "read", "--tab", tab)
-        letter = ref_of(text, '"Letter"')
+        letter = ref_of(page(env, "read", "--tab", tab), '"Letter"')
         said = page(env, "type", letter, "Hello", "--tab", tab, status=1)
         assert told in said, (how, said)
         time.sleep(3)
