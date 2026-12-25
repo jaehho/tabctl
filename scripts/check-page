@@ -1056,7 +1056,7 @@ def check_waiting(env: dict, browser: Browser) -> None:
     page(env, "wait", "--text", "Sign up", "--tab", tab)
     page(env, "press", "Escape", "--tab", tab)
     record = (Path(env["HOME"]).parent / "log.jsonl").read_text()
-    entries = [json.loads(line) for line in record.splitlines()]
+    entries = [json.loads(x) for x in record.splitlines() if x]
     named = [e["element"] for e in entries if "element" in e][-2:]
     assert named == ["the page"] * 2, named
     [went] = [e for e in entries if e.get("to", "").endswith("?again")][-1:]

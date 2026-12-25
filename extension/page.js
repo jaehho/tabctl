@@ -477,7 +477,7 @@ globalThis.tabctlPage ??= (() => {
   }
 
   function describe(element) {
-    if (element === element.ownerDocument.body) {
+    if (element === element.ownerDocument.body && !element.isContentEditable) {
       // Its content is the page's text, which stays out of the record.
       return "the page";
     }
