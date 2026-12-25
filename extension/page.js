@@ -1606,8 +1606,13 @@ globalThis.tabctlPage ??= (() => {
   const LOCAL = /^(localhost|127(\.\d+){3}|\[::1\])(:\d{1,5})?$/i;
 
   function namesPlace(value) {
-    const said = value.normalize("NFKC").trim();
-    return PLACE.test(said) && !LOCAL.test(said);
+    // Some take a port after a space, or several servers.
+    const words = value.normalize("NFKC").trim().split(/[\s,;]+/);
+    return words.some((word) => {
+      // The dot of "Inc." among other words makes no host.
+      const host = words.length > 1 ? word.replace(/\.$/, "") : word;
+      return PLACE.test(host) && !LOCAL.test(host);
+    });
   }
 
   // A field that says where the login goes on to, as the pages of database
@@ -1623,7 +1628,7 @@ globalThis.tabctlPage ??= (() => {
     const field = [...(last.form?.elements ?? []), ...seenFields()].find(
       (e) =>
         types.includes(e.type) &&
-        e !== login.user &&
+        ![login.user, ...(login.codes ?? [])].includes(e) &&
         !isFor(e, "username") &&
         !isSecret(e) &&
         e.value.toLowerCase() !== user.toLowerCase() &&

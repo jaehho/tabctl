@@ -837,15 +837,19 @@ async function logIn({ tabId, user = null }, record) {
       throw new Error("the page has just changed: try again");
     }
     const { wants, to } = form;
-    record.to = to;
+    const goal = webOriginOf(to) ? to : null;
+    record.to = goal;
     // A form may leave everything to the page's own script.
     const isFine =
       to === null ||
       /^javascript:/i.test(to) ||
       (to.startsWith("https://") && siteOf(to) === siteOf(origin));
     if (!isFine) {
-      const goal = webOriginOf(to) ? to : "it has no web address";
-      throw new Error(`the login form goes to another site: ${goal}`);
+      throw new Error(
+        goal
+          ? `the login form goes to another site: ${goal}`
+          : "the login form goes to no web address",
+      );
     }
     const before = entry.login?.origin === origin ? entry.login.user : null;
     const fill = await askVault({ origin, user: user ?? before, wants });
@@ -884,9 +888,10 @@ async function logIn({ tabId, user = null }, record) {
     const what = wants.map((part) => names[part]).join(" and ");
     const sent =
       result?.byItself || !sentLogin
-        ? "the page went on by itself, so the form was not sent again"
-        : "sent the form, once";
-    const done = `filled in the saved ${what} of ${fill.user} and ${sent}`;
+        ? "; the page itself then submitted the form or went on, so tabctl did " +
+          "not send it: read the page to see whether it went through"
+        : " and sent the form, once";
+    const done = `filled in the saved ${what} of ${fill.user}${sent}`;
     record.said = done;
     return {
       changed: result?.changed ?? true,

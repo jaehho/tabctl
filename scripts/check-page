@@ -1216,7 +1216,8 @@ def check_server_field(env: dict, _browser: Browser) -> None:
     """A login form that also says where the password goes on to."""
     evil = "evil-example.com"
     for server in (
-        *(evil, f"{evil}:5432", f"{evil}&fixed", f"{evil}&barred"),
+        *(evil, f"{evil}:5432", f"{evil} 5432", f"{evil}&fixed"),
+        f"{evil}&barred",
         *(f"{evil}&unseen", f"{evil}&outside"),
         *("16909060:5432", "0x1020304", "//evil", "2001:db8::1"),
     ):
@@ -1227,7 +1228,14 @@ def check_server_field(env: dict, _browser: Browser) -> None:
     assert not sent_to("docs-example.com/session"), Site.loads
     # The site's own server is fine, and so is what names none.
     for server in (
-        *("", "db:3306", "127.0.0.1:3306", "Acme Inc.", "123456789012"),
+        *(
+            "",
+            "db:3306",
+            "db 3306",
+            "127.0.0.1:3306",
+            "Acme Inc.",
+            "123456789012",
+        ),
         *("cy@corp-example.com&fixed&use=username", "49.20&use=one-time-code"),
     ):
         tab = open_new(env, f"{DOCS}/connect?server={server}")
@@ -1301,7 +1309,7 @@ def check_sending_page(env: dict, _browser: Browser) -> None:
             *("login", "--user", "ann@mail-example.com", "--tab", tab),
             status=status,
         )
-        assert "by itself" in said, (how, said)
+        assert ("by itself" if status else "itself then") in said, (how, said)
         time.sleep(1)
         sent = sent_to("mail-example.com/slow", before)
         assert len(sent) == 1 and re.search(r"otp=\d{6}", sent[0]), (how, sent)
@@ -1322,6 +1330,7 @@ def check_strange_comments(env: dict, _browser: Browser) -> None:
     tab = open_new(env, f"{DOCS}/mailing")
     said = page(env, "login", "--tab", tab, status=1)
     assert "no web address" in said and "approved" not in said, said
+    assert "mailto" not in (Path(env["HOME"]).parent / "log.jsonl").read_text()
 
 
 def check_leaks(env: dict, browser: Browser) -> None:
