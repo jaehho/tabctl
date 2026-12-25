@@ -47,7 +47,7 @@ ENTRIES = {
 # rbw as far as tabctl uses it: each call is written to `calls`, and the
 # vault is open while the file `open` is there.
 STUB = """#!/usr/bin/python3 -I
-import json, pathlib, sys, time
+import json, os, pathlib, sys, time
 home = pathlib.Path({home!r})
 entries = json.loads((home / "entries").read_text())
 args = sys.argv[1:]
@@ -56,12 +56,24 @@ with (home / "calls").open("a") as calls:
 is_open = home / "open"
 if args == ["unlocked"]:
     sys.exit(0 if is_open.exists() else 1)
-if args == ["unlock"]:
-    while (home / "asking").exists():
-        time.sleep(0.05)
+stopped = home / "stopped"
+if args == ["stop-agent"]:
+    is_open.unlink(missing_ok=True)
+    stopped.touch()
+elif args == ["unlock"]:
+    stopped.unlink(missing_ok=True)
+    # The window is the agent's, and outlives the command that asked for it.
+    agent = os.fork()
+    if agent == 0:
+        os.setsid()
+        while (home / "asking").exists():
+            time.sleep(0.05)
+        if not (home / "cancelled").exists() and not stopped.exists():
+            is_open.touch()
+        os._exit(0)
+    os.waitpid(agent, 0)
     if (home / "cancelled").exists():
         sys.exit("rbw unlock: failed: pinentry cancelled")
-    is_open.touch()
 elif args == ["lock"]:
     is_open.unlink(missing_ok=True)
 elif not is_open.exists():
@@ -290,13 +302,22 @@ class HostVault(unittest.TestCase):
         self.wait_until(lambda: "unlock" in self.calls())
         return host
 
-    def test_switching_off_while_he_is_asked_locks_rbw(self):
-        self.start_asking().say({"event": "agents", "on": False})
-        self.wait_until(lambda: "lock" in self.calls())
+    def answer_too_late(self):
+        """Type the master password in the window left open."""
+        self.wait_until(lambda: {"lock", "stop-agent"} & set(self.calls()))
+        time.sleep(0.2)
+        (self.home / "asking").unlink()
+        time.sleep(0.3)
 
-    def test_firefox_ending_while_he_is_asked_locks_rbw(self):
+    def test_switching_off_while_he_is_asked_leaves_rbw_locked(self):
+        self.start_asking().say({"event": "agents", "on": False})
+        self.answer_too_late()
+        self.assertFalse((self.home / "open").exists())
+
+    def test_firefox_ending_while_he_is_asked_leaves_rbw_locked(self):
         self.start_asking().kill()
-        self.wait_until(lambda: "lock" in self.calls())
+        self.answer_too_late()
+        self.assertFalse((self.home / "open").exists())
 
     def test_the_socket_gets_no_login(self):
         """A line on the socket reaches the extension only as a request

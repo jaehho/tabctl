@@ -109,9 +109,20 @@ tabctl page log                            # the record of all this
 
 #### Logins
 
-When you switch agents on, `rbw` unlocks your vault, which may ask you for the master password. tabctl reads the logins into the memory of its native host and locks `rbw` again if it was locked before. It forgets them when you switch agents off or Firefox quits.
+When you switch agents on, `rbw` unlocks your vault, which may ask you for the master password. tabctl reads the logins into the memory of its native host and locks `rbw` again if it was locked before. It forgets them when you switch agents off or Firefox quits. That memory is kept out of swap, but hibernating writes all memory to disk, the logins with it: switch agents off before you hibernate, or encrypt your swap. The passwords that were filled in, those alone, stay in Firefox's own memory until it quits, so that a page that still shows one does not give it away when you switch agents on again. For them, quit Firefox before you hibernate, or encrypt your swap.
 
-A login is filled in only on an `https` page whose host and port are exactly those of an address saved with it, only in the page itself and not in a frame, and only when it is sent to the same site. If a site signs you in on another host, add that address to the login in Bitwarden. A one-time code is filled in too if its key is saved there. The agent gets to see neither the password nor the code, also when the page shows them afterwards. What is in password and code fields is never told, and an agent cannot type in them.
+A login is filled in only on an `https` page whose host and port are exactly those of an address saved with it, only in the page itself and not in a frame, and only when it is sent to the same site. Some login pages also ask which server to log in to, and a link can fill that in: while such a field holds what looks like an outside address, nothing is filled in. If a site signs you in on another host, add that address to the login in Bitwarden. A one-time code is filled in too if its key is saved there. The agent gets to see neither the password nor the code, also when the page shows them afterwards. What is in password and code fields is never told, and an agent cannot type in them.
+
+In a few cases, all of them rare, a login can still go astray. To another site:
+
+- when a login page takes the server to log in to from its address, an earlier step or a hidden field, and shows no field that names it: a link can then choose the server;
+- when the site's own script sends the login elsewhere, or changes where the form goes just as the button is pressed.
+
+To the agent:
+
+- up to three characters of a password, where `tabctl` cuts a long text in the middle of it;
+- a password that a page shows in an unusual encoding, reversed for one;
+- a short password that an agent guesses: that it is hidden confirms the guess.
 
 #### The record
 

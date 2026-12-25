@@ -21,7 +21,7 @@ from tabctl.model import (
     parse_group,
     parse_listing,
 )
-from tabctl.page import add_page_parser, run_page
+from tabctl.page import add_page_parser, clean_text, run_page
 from tabctl.rules import (
     default_rules_path,
     describe_step,
@@ -362,4 +362,6 @@ def close_duplicates(args: argparse.Namespace, ask) -> int:
 
 
 def emit(args: argparse.Namespace, record, text: str) -> None:
-    print(json.dumps(record) if args.json else text)
+    """Print record, or text, in which pages have named their tabs."""
+    lines = "\n".join(clean_text(line) for line in text.split("\n"))
+    print(json.dumps(record) if args.json else lines)

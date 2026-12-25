@@ -186,10 +186,13 @@ globalThis.tabctlPage ??= (() => {
     return host !== null && isSecret(host);
   }
 
+  // What a cut text ends with. agents.js gives another one with each call and
+  // turns it into "…", so that it can tell a cut from a "…" of the page's.
+  let cutMark = "…";
   // Without the half of a character that a cut may leave.
   const cut = (text, limit) =>
     text.length > limit
-      ? `${text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "")}…`
+      ? `${text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "")}${cutMark}`
       : text;
   // For words of the page that are quoted in tabctl's own: without what
   // would end the quote or turn the rest around.
@@ -481,7 +484,11 @@ globalThis.tabctlPage ??= (() => {
     const isRow = ["row", "listitem", "article"].includes(role);
     const name =
       nameOf(element) || (role && !isRow ? "" : contentName(element));
-    const kind = role || element.localName;
+    // Said outside the quotes, where a page's own words do not belong.
+    const tag = /^[a-z0-9]{1,20}$/.test(element.localName)
+      ? element.localName
+      : "element";
+    const kind = role || tag;
     // Shorter than in the page's text, since this is said outside it.
     return name
       ? `${kind} "${cut(plain(name), SAID_LIMIT)}"`
@@ -588,7 +595,18 @@ globalThis.tabctlPage ??= (() => {
     let text = "";
 
     function flush(depth) {
-      const line = squash(text).replace(/^[\s|]+|[\s|]+$/g, "");
+      const all = squash(text);
+      const isEdge = (at) => all[at] === " " || all[at] === "|";
+      let from = 0;
+      let to = all.length;
+      // A pattern takes seconds for a long row of bars.
+      while (from < to && isEdge(from)) {
+        from++;
+      }
+      while (to > from && isEdge(to - 1)) {
+        to--;
+      }
+      const line = all.slice(from, to);
       text = "";
       if (line && !controls) {
         lines.push({ depth, role: "text", name: line });
@@ -1101,7 +1119,7 @@ globalThis.tabctlPage ??= (() => {
     }
     const link = reached.find((e) => e.matches(":any-link"));
     const address = link ? addressOf(link) : null;
-    if (link && !/^(https?|javascript):/.test(address)) {
+    if (link && !(/^(https?|javascript):/.test(address) && URL.canParse(address))) {
       const to = cut(plain(address), SAID_LIMIT);
       return { error: `the link leads out of the page, to "${to}"` };
     }
@@ -1570,27 +1588,36 @@ globalThis.tabctlPage ??= (() => {
   const isFor = (field, use) =>
     (field.getAttribute("autocomplete") ?? "").split(/\s+/).includes(use);
 
-  function shownFields() {
+  function seenFields() {
     // Of the page itself and its components, not of its frames.
     const roots = [
       document,
       ...placesIn(document).filter((place) => place.ownerDocument === document),
     ];
     return roots
-      .flatMap((root) => [...root.querySelectorAll("input")])
+      .flatMap((root) => [...root.querySelectorAll("input, textarea")])
       .filter((e) => {
         const { width, height } = e.getBoundingClientRect();
         const isSeen = e.checkVisibility({
           opacityProperty: true,
           visibilityProperty: true,
         });
-        return isSeen && width > 1 && height > 1 && !isDisabled(e) && !e.readOnly;
+        return isSeen && width > 1 && height > 1;
       });
   }
+
+  const shownFields = () =>
+    seenFields().filter((e) => !isDisabled(e) && !e.readOnly);
 
   // What of a login the page asks for: {user, password, codes, form}, each
   // null or a field of it, or {error}.
   function findLogin() {
+    // Such as somebody's file: location still names the site.
+    if (self.origin !== location.origin) {
+      return {
+        error: "the site keeps this page apart from itself: no login is for it",
+      };
+    }
     const fields = shownFields();
     const takesText = (e) => ["text", "email", "tel", "number"].includes(e.type);
     const together = (a, b) => a.form === b.form;
@@ -1650,6 +1677,81 @@ globalThis.tabctlPage ??= (() => {
     };
   }
 
+  const wantsOf = (found) =>
+    [
+      found.user && "user",
+      found.password && "password",
+      found.codes && "code",
+    ].filter(Boolean);
+
+  // What may name another machine: db.example, //db, ::1, or 1.2.3.4 as one
+  // number, but neither db:3306 nor "Acme Inc.".
+  const PLACE =
+    /^\S*[.\u3002%]\S*$|^\S*\/\/|^(\d{8,10}|0x[\da-f]+|0[0-7]{8,11})(?=$|[:/])|^\S*:(?!\d{1,5}$)/i;
+  const LOCAL = /^(localhost|127(\.\d+){3}|\[::1\])(:\d{1,5})?$/i;
+
+  function namesPlace(value) {
+    // Some take a port after a space, or several servers.
+    const words = value.normalize("NFKC").trim().split(/[\s,;]+/);
+    return words.some((word) => {
+      // The dot of "Inc." among other words makes no host.
+      const host = words.length > 1 ? word.replace(/\.$/, "") : word;
+      return PLACE.test(host) && !LOCAL.test(host);
+    });
+  }
+
+  // A field that says where the login goes on to, as the pages of database
+  // and mail clients have: the site itself then sends the password there, and
+  // a link can have filled the field in. Script-driven pages have it outside
+  // the form.
+  function findPlace(login, user) {
+    const last = login.password ?? login.codes?.[0];
+    if (!last) {
+      return null;
+    }
+    const types = ["text", "search", "url", "tel", "number", "textarea"];
+    const field = [...(last.form?.elements ?? []), ...seenFields()].find(
+      (e) =>
+        types.includes(e.type) &&
+        ![login.user, ...(login.codes ?? [])].includes(e) &&
+        !isFor(e, "username") &&
+        !isSecret(e) &&
+        e.value.toLowerCase() !== user.toLowerCase() &&
+        namesPlace(e.value),
+    );
+    return field
+      ? {
+          error:
+            `${describe(field)} beside the login says "` +
+            `${cut(plain(squash(field.value)), SAID_LIMIT)}", where the site ` +
+            "may send the password on to: empty that field, or leave this " +
+            "login to the user",
+        }
+      : null;
+  }
+
+  // Whether a form that went `to` when agents.js judged it still goes there,
+  // or stays on the site's own host.
+  function isSameGoal(form, button, to) {
+    const goal = form && goalOf(form, button);
+    const originOf = (url) => URL.parse(url)?.origin;
+    return (
+      goal === to ||
+      (/^https:/.test(goal) &&
+        [location.origin, originOf(to)].includes(originOf(goal)))
+    );
+  }
+
+  // By GET, a page whose script does not take over would put the password in
+  // the address. Whatever is no method counts as GET too.
+  function sendByPost(form, button) {
+    const isButtons = button?.hasAttribute("formmethod");
+    if ((isButtons ? button.formMethod : form.method) === "get") {
+      form.setAttribute("method", "post");
+      button?.removeAttribute("formmethod");
+    }
+  }
+
   const SIGN_IN =
     /^(sign|log) ?in\b|^(continue|next|submit|verify|confirm|entrar|iniciar sesión|connexion|se connecter|anmelden|einloggen|weiter|로그인|다음|확인)$/i;
 
@@ -1689,32 +1791,45 @@ globalThis.tabctlPage ??= (() => {
     if (asks) {
       return { error: asks };
     }
-    const wants = [
-      found.user && "user",
-      found.password && "password",
-      found.codes && "code",
-    ].filter(Boolean);
     const { form } = found;
-    return { wants, to: form && goalOf(form, defaultButton(form)) };
+    const to = form && goalOf(form, defaultButton(form));
+    return { wants: wantsOf(found), to };
   }
 
   // Puts a login in the page's form and sends it once. `to` is where the
-  // form went when agents.js judged it.
-  async function fillLogin({ to, user, password, code }) {
+  // form went when agents.js judged it, and `wants` what the page took.
+  async function fillLogin({ to, wants, user, password, code }) {
     const found = findLogin();
     if (found.error) {
       return found;
     }
     const { form } = found;
     let button = form && defaultButton(form);
-    if ((form && goalOf(form, button)) !== to) {
+    if (
+      (form && goalOf(form, button)) !== to ||
+      wantsOf(found).join() !== wants.join()
+    ) {
       return { error: "the page has just changed: try again" };
+    }
+    const place = findPlace(found, user);
+    if (place) {
+      return place;
     }
     const secrets = [found.password, ...(found.codes ?? [])].filter(Boolean);
     secrets.forEach((field) => passwords.add(field));
     const last = secrets.at(-1) ?? found.user;
-    const enabledBefore = form ? [] : shownButtons(last.getRootNode());
+    const buttons = form ? [button].filter(Boolean) : shownButtons(last.getRootNode());
+    const enabledBefore = buttons.filter((e) => !isDisabled(e));
     const empty = () => secrets.forEach((field) => setText(field, ""));
+    // Some pages send by themselves what is complete.
+    let isSent = false;
+    const noteSent = () => {
+      isSent = true;
+    };
+    if (form) {
+      form.addEventListener("submit", noteSent, true);
+      sendByPost(form, button);
+    }
     if (found.user) {
       setText(found.user, user);
     }
@@ -1726,23 +1841,50 @@ globalThis.tabctlPage ??= (() => {
     );
     // Many pages enable their button only once the fields are filled in.
     await pause(LOOK_MS);
-    if (!last.isConnected) {
-      return { sent: true, changed: true };
-    }
+    const { isOver, isLeaving } = await browser.runtime.sendMessage({
+      sendsLogin: true,
+    });
+    form?.removeEventListener("submit", noteSent, true);
     button ??= form ? null : looseButton(last, enabledBefore);
+    const isBarred = button !== null && isDisabled(button);
+    if (isSent || isLeaving) {
+      return { byItself: true, changed: true };
+    }
+    if (isOver) {
+      empty();
+      return { error: "the login was stopped, so it was emptied and not sent" };
+    }
+    if (
+      !last.isConnected ||
+      isDisabled(last) ||
+      (secrets.length > 0 && secrets.every((field) => field.value === "")) ||
+      (isBarred && found.codes) ||
+      enabledBefore.some(
+        (e) => isDisabled(e) && (form || SIGN_IN.test(nameOf(e))),
+      )
+    ) {
+      return {
+        error:
+          "the login is filled in, and the page may have sent it by itself, so " +
+          "tabctl did not: read the page before trying again",
+        isUnclear: true,
+      };
+    }
     const missing = form && button && missingIn(button);
-    if (missing || (button && isDisabled(button))) {
+    if (missing || isBarred) {
       empty();
       return missing ?? { error: `${describe(button)} stays disabled` };
     }
+    if (last.form !== form || !isSameGoal(form, button, to)) {
+      empty();
+      return {
+        error:
+          "once filled in, the login form goes to another place, so it was " +
+          "emptied and not sent",
+      };
+    }
     if (form) {
-      // By GET, a page whose script does not take over would put the
-      // password in the address.
-      const method = button?.getAttribute("formmethod") ?? form.getAttribute("method");
-      if (/^(get)?$/i.test(method ?? "")) {
-        form.setAttribute("method", "post");
-        button?.removeAttribute("formmethod");
-      }
+      sendByPost(form, button);
       keepInTab(form, button);
     }
     const point = button && pressPoint(button);
@@ -1833,6 +1975,7 @@ globalThis.tabctlPage ??= (() => {
   // answers with the number it left off at.
   const numbered = (call) => async (given) => {
     nextRef = Math.max(nextRef, given.nextRef);
+    ({ cutMark } = given);
     for (const place of [window, ...placesIn(document)]) {
       const root = place.document ?? place;
       for (const field of root.querySelectorAll('input[type="password"]')) {
