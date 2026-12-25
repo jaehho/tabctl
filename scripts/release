@@ -79,14 +79,17 @@ def bump_versions(root: Path, old: str, new: str) -> dict[Path, str]:
 def add_update(updates: dict, addon_id: str, entry: dict) -> dict:
     """updates.json's content with entry listed last for addon_id."""
     addons = dict(updates.get("addons", {}))
-    listed = list(addons.get(addon_id, {}).get("updates", []))
-    addons[addon_id] = {"updates": [*listed, entry]}
+    listed = addons.get(addon_id, {}).get("updates", [])
+    others = [e for e in listed if e["version"] != entry["version"]]
+    addons[addon_id] = {"updates": [*others, entry]}
     return {**updates, "addons": addons}
 
 
 def git(*args: str, root: Path = ROOT) -> str:
     out = subprocess.run(
         ["git", "-C", str(root), *args],
+        # A hook that pushes each commit would push main as well.
+        env={**os.environ, "GIT_AUTO_PUSH": "0"},
         capture_output=True,
         text=True,
         check=True,
@@ -94,9 +97,13 @@ def git(*args: str, root: Path = ROOT) -> str:
     return out.stdout.strip()
 
 
-def check_clean_main(root: Path) -> None:
+def check_on_main(root: Path) -> None:
     if git("branch", "--show-current", root=root) != "main":
         raise ReleaseError("release from main")
+
+
+def check_clean_main(root: Path) -> None:
+    check_on_main(root)
     if git("status", "--porcelain", root=root):
         raise ReleaseError("commit or stash your changes first")
     git("fetch", "-q", "origin", root=root)
@@ -161,7 +168,11 @@ def main() -> int:
     xpi = ROOT / "dist" / f"tabctl-{args.version}.xpi"
 
     if args.finish:
-        if not is_published(tag):
+        check_on_main(ROOT)
+        if not is_published(tag, xpi):
+            # Such as a draft, which gh makes before it uploads.
+            draft = ["gh", "release", "delete", tag, "--yes", "--repo", REPO]
+            subprocess.run(draft, capture_output=True, check=False)
             publish(tag, xpi)
         announce(args.version, tag, xpi)
         return 0
@@ -202,11 +213,20 @@ def main() -> int:
     return 0
 
 
-def is_published(tag: str) -> bool:
+def is_published(tag: str, xpi: Path) -> bool:
+    """Whether the release is there for all to see, with its file."""
     view = ["gh", "release", "view", tag, "--repo", REPO]
-    return (
-        subprocess.run(view, capture_output=True, check=False).returncode == 0
+    out = subprocess.run(
+        [*view, "--json", "isDraft,assets"],
+        capture_output=True,
+        text=True,
+        check=False,
     )
+    if out.returncode != 0:
+        return False
+    release = json.loads(out.stdout)
+    files = [asset["name"] for asset in release["assets"]]
+    return not release["isDraft"] and xpi.name in files
 
 
 def publish(tag: str, xpi: Path) -> None:
@@ -237,7 +257,8 @@ def announce(version: str, tag: str, xpi: Path) -> None:
     updates_path.write_text(json.dumps(updates, indent=2) + "\n")
 
     git("add", "updates.json")
-    git("commit", "-q", "-m", f"chore(release): announce {version}")
+    if git("diff", "--cached", "--name-only"):
+        git("commit", "-q", "-m", f"chore(release): announce {version}")
     git("push", "-q", "origin", "main")
     print(f"released {tag}: {xpi.name}, sha256 {digest}")
 

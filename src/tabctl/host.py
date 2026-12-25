@@ -171,17 +171,12 @@ def find_peer(writer: asyncio.StreamWriter) -> int:
     return pid
 
 
-def refuse_constant(name: str):
-    """NaN and Infinity are no JSON, and Firefox hangs up on them."""
-    raise ValueError(f"{name} is not JSON")
-
-
 async def answer_request(
     relay: Relay, line: bytes, *, timeout: float, log: PageLog, pid: int
 ):
     """The reply to one request line from the CLI."""
     try:
-        request = json.loads(line, parse_constant=refuse_constant)
+        request = json.loads(line)
         command, args = request["cmd"], request.get("args", {})
         is_page = command.startswith(PAGE_PREFIX)
         caller = describe_caller(request.get("caller"), pid)
@@ -301,7 +296,9 @@ def send_native(channel: Channel, message: dict) -> None:
         message = {**message, "fill": channel.hide(message["fill"])}
     # Checked before it is sealed, which counts it as sent. A sealed
     # message is JSON within JSON.
-    size = len(json.dumps(message if is_plain else json.dumps(message)))
+    # NaN and Infinity are no JSON, and Firefox hangs up on them too.
+    body = json.dumps(message, allow_nan=False)
+    size = len(body if is_plain else json.dumps(body))
     if size > FRAME_LIMIT:
         raise ValueError(f"{size} bytes are too many for one message")
     out = message if is_plain else channel.seal(message)
@@ -340,7 +337,7 @@ def heed_signed(
             )
         except LogError as error:
             problem = str(error)
-        send({"logProblem": problem})
+        send({"logProblem": problem, "isMissed": problem is not None})
         vault.heed(message)
     elif event == "login":
         vault.heed(message)

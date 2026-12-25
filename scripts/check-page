@@ -836,6 +836,8 @@ def check_switch(env: dict, browser: Browser) -> None:
     browser.close_panel()
     is_off()
     switch_on(browser)
+    page(env, "go", f"{KNOWN}/form", "--tab", tab)
+    page(env, "wait", "--text", "Sign up", "--tab", tab)
     again = page(env, "read", "--tab", tab, "--controls")
     refs = [
         {int(n) for n in re.findall(r"\[e(\d+)\]", text)}
@@ -992,18 +994,35 @@ def check_app(env: dict, _browser: Browser) -> None:
     said = page(env, "click", ref_of(text, "Slow link"), *on)
     assert "nothing" not in said, said
     page(env, "wait", "--url", "*/slow", *on)
-    tab = open_new(env, f"{KNOWN}/terms")
+    print("ok: common layouts and widgets work")
+
+
+def check_terms(env: dict, browser: Browser) -> None:
+    """A label with a link in it, a form for a new tab, and a click that
+    waits for the user."""
+    shown = base.tabctl(env, "open", f"{KNOWN}/terms", "--new", "--json")
+    tab = shown["tab"]["id"]
+    page(env, "wait", "--text", "terms of use", "--tab", tab)
     box = ref_of(page(env, "read", "--tab", tab), "checkbox")
     page(env, "click", box, "--tab", tab)
     said = page(env, "read", "--tab", tab)
     assert "ticked true" in said, said
+    where = ref_of(said, '"Where"')
     page(env, "click", ref_of(said, '"Find"'), "--tab", tab)
-    page(env, "click", ref_of(said, '"Where"'), "--tab", tab)
+    page(env, "click", where, "--tab", tab)
+    assert "_self" in page(env, "read", "--tab", tab)
     action = ref_of(said, '"Action"')
     told = page(env, "select", action, "Archive", "--tab", tab)
     assert 'which now shows "Pick one"' in told, told
+    log = Path(env["HOME"]).parent / "log.jsonl"
+    before = log.read_text().count('"command": "click"')
+    browser.click_in_page(400, 400)
+    page(env, "click", where, "--tab", tab)
     assert "elsewhere" in page(env, "read", "--tab", tab)
-    print("ok: common layouts and widgets work")
+    tries = log.read_text().count('"command": "click"') - before
+    # The first try, which the user held up, and the one that was done.
+    assert tries == len(["refused", "done"]), f"{tries} entries for one click"
+    print("ok: labels, forms and the record are left as they should be")
 
 
 def check_waiting(env: dict, browser: Browser) -> None:
@@ -1192,6 +1211,10 @@ def check_upload(env: dict, browser: Browser) -> None:
     assert "takes a folder" in said, said
     said = page(env, "upload", ref_of(text, "Inside"), link, *on)
     assert "gave link.pdf to" in said, said
+    # As large as it may be.
+    (folder / "film.mp4").write_bytes(bytes(100_000_000))
+    page(env, "upload", photos, folder / "film.mp4", *on)
+    assert '"film.mp4"' in page(env, "read", *on)
     page(env, "upload", plain, paths[0], *on)
     page(env, "click", send, *on)
     page(env, "wait", "--url", "*/uploaded", *on)
@@ -1254,8 +1277,8 @@ def check_slow(env: dict, browser: Browser) -> None:
     print("ok: what is said and recorded of slow and stuck pages is true")
 
 
-def check_sure(env: dict, browser: Browser) -> None:
-    """What was given up is not done later, and unsaved work stays."""
+def check_sure(env: dict, _browser: Browser) -> None:
+    """What was given up is not done later."""
     done = base.tabctl(env, "open", f"{KNOWN}/stuck", "--new", "--json")
     on = ("--tab", done["tab"]["id"])
     page(env, "wait", "--text", "Get stuck", *on)
@@ -1285,6 +1308,13 @@ def check_sure(env: dict, browser: Browser) -> None:
         assert not typed, f"typed after it was given up: {how}"
     print("ok: an action that was given up is not done later")
 
+
+def check_unsaved(env: dict, browser: Browser) -> None:
+    """A tab is not sent on over what the user has not saved."""
+    done = base.tabctl(env, "open", f"{KNOWN}/stuck", "--new", "--json")
+    on = ("--tab", done["tab"]["id"])
+    page(env, "wait", "--text", "Get stuck", *on)
+    text = page(env, "read", *on)
     page(env, "click", ref_of(text, "Get stuck"), *on)
     time.sleep(1)
     said = page(env, "go", f"{KNOWN}/second", *on, status=1)
@@ -1304,6 +1334,13 @@ def check_sure(env: dict, browser: Browser) -> None:
     page(env, "click", ref_of(page(env, "read", *on), "Broken link"), *on)
     time.sleep(1.5)
     page(env, "go", f"{KNOWN}/to-cut", *on)
+    page(env, "go", f"{KNOWN}/cut", *on)
+    time.sleep(1.5)
+    page(env, "go", f"{KNOWN}/to-cut", *on)
+    browser.run('gBrowser.addTrustedTab("about:newtab")')
+    tabs = base.tabctl(env, "ls", "--json")["tabs"]
+    [new] = [t["id"] for t in tabs if t["url"] == "about:newtab"]
+    page(env, "go", f"{KNOWN}/second", "--tab", new)
     print("ok: a tab is not sent on over what the user has not saved")
 
 
@@ -1784,12 +1821,14 @@ PARTS = {
     "read": check_read,
     "act": check_act,
     "app": check_app,
+    "terms": check_terms,
     "waiting": check_waiting,
     "apart": check_apart,
     "tabs": check_tabs,
     "upload": check_upload,
     "slow": check_slow,
     "sure": check_sure,
+    "unsaved": check_unsaved,
     "ways": check_ways,
     "login": check_login,
     "leaks": check_leaks,

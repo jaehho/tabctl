@@ -1113,8 +1113,15 @@ globalThis.tabctlPage ??= (() => {
     for (const [element, name] of were) {
       element?.setAttribute(name, "_self");
     }
-    // The user's own click goes where the page meant it to.
-    setTimeout(() => {
+    // The user's own click goes where the page meant it to. The page may send
+    // the form some time after the agent's.
+    const view = form.ownerDocument.defaultView;
+    const putBack = (event) => {
+      if (!event.isTrusted) {
+        return;
+      }
+      view.removeEventListener("pointerdown", putBack, true);
+      view.removeEventListener("keydown", putBack, true);
       for (const [element, name, value] of were) {
         if (value === null) {
           element.removeAttribute(name);
@@ -1122,7 +1129,9 @@ globalThis.tabctlPage ??= (() => {
           element?.setAttribute(name, value);
         }
       }
-    }, NOTICE_MS);
+    };
+    view.addEventListener("pointerdown", putBack, true);
+    view.addEventListener("keydown", putBack, true);
   }
 
   async function click(element) {
@@ -1572,7 +1581,7 @@ globalThis.tabctlPage ??= (() => {
     const changed = await watching(element, () => {
       isPages = !pressOn(element, key);
     });
-    // Where the page has a use of its own for Enter, no form was sent.
+    // Where the page has a use of its own for Enter, tabctl sent no form.
     const its = isPages && outcome.effect === "submit" && { effect: "press", to: null };
     return { ...outcome, ...its, done, changed };
   }
@@ -1944,9 +1953,12 @@ globalThis.tabctlPage ??= (() => {
   // What an action is about to do: the element it is for, whether what is typed
   // there may be written down, and what comes of it.
   function look({ ref, kind, key }) {
+    const isUserAtWork = navigator.userActivation?.isActive === true;
     const element = ref ? resolve(ref) : focused();
     if (!element) {
-      return { error: `no element ${ref} on the page now: read the page again` };
+      return ref
+        ? { error: `no element ${ref} on the page now: read the page again` }
+        : { isUserAtWork };
     }
     const outcome = {
       click: () => clickOutcome(element, reachedFrom(element)),
@@ -1958,6 +1970,7 @@ globalThis.tabctlPage ??= (() => {
     return {
       element: describe(element),
       isPrivate: isPrivate(element),
+      isUserAtWork,
       ...outcome,
     };
   }

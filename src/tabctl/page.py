@@ -410,6 +410,7 @@ def act(ask: Ask, request: dict, command: str = "page-act") -> dict:
     """Have an action done, once the user is not at work in the
     page, which Firefox counts for 5 s from their last click or key."""
     end = time.monotonic() + USER_WAIT_S
+    retry = {**request, "isRetry": True}
     while True:
         try:
             return ask(command, request)
@@ -417,6 +418,7 @@ def act(ask: Ask, request: dict, command: str = "page-act") -> dict:
             at_work = "the user is at work" in str(error)
             if not at_work or time.monotonic() >= end:
                 raise
+        request = retry
         time.sleep(POLL_S)
 
 

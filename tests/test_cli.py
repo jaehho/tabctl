@@ -101,6 +101,26 @@ class Close(unittest.TestCase):
                 if argv == ["dedupe"]:
                     self.assertIn("tab 1", out.getvalue())
 
+    def test_a_slow_answer_and_the_last_tab_are_no_failure(self):
+        """What was to be closed is closed."""
+        nothing = {"windows": [], "groups": [], "tabs": []}
+
+        def slow(_path, command, _args):
+            if command == "list":
+                return nothing
+            raise TabctlError("Firefox did not answer within 4 s")
+
+        def quits(_path, command, _args):
+            if command == "list":
+                raise TabctlError("no Firefox is running")
+
+        for answer in (slow, quits):
+            with (
+                self.subTest(answer.__name__),
+                mock.patch("tabctl.cli.send_request", answer),
+            ):
+                self.assertEqual(main(["close", "1"]), 0)
+
 
 class WindowPerOrigin(unittest.TestCase):
     def test_says_when_the_extension_ignored_it(self):

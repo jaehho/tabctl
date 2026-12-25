@@ -142,7 +142,7 @@ class Host(unittest.TestCase):
         host.hear()
         with ThreadPoolExecutor() as pool:
             request, asked = self.start_page_command(host, "page-act", pool)
-            for args in ({"x": float("nan")}, {"text": '"' * 400_000}):
+            for args in ({"x": float("inf")}, {"text": '"' * 400_000}):
                 with self.assertRaisesRegex(TabctlError, "bad request"):
                     send_request(self.sock, "page-act", args)
             # The next one is still in order.

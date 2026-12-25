@@ -327,12 +327,22 @@ def close_and_look(ask, tab_ids: list[int]) -> tuple[set[int], str]:
     if not tab_ids:
         return set(), ""
     said = []
+    is_slow = False
     try:
         ask("close", {"tabIds": tab_ids})
     except TabctlError as error:
         said.append(str(error))
-    shown = {t.id for t in parse_listing(ask("list", {})).tabs}
+        is_slow = "did not answer" in said[0]
+    try:
+        shown = {t.id for t in parse_listing(ask("list", {})).tabs}
+    except TabctlError:
+        if said:
+            raise
+        # Firefox quits with its last tab.
+        return set(tab_ids), ""
     kept = sorted(shown & set(tab_ids))
+    if is_slow and not kept:
+        return set(tab_ids), ""
     if kept:
         said.append(
             f"still open: {', '.join(map(str, kept))} (where something may be "
