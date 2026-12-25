@@ -318,7 +318,7 @@ COMMENTS_PAGE = f"""<!doctype html><title>Comments</title>
 STUCK_PAGE = """<!doctype html><title>Stuck</title>
 <button onclick="setTimeout(stick, 1200)">Get stuck</button>
 <button onclick="fetch('/mailed?stuck')">Order now</button><script>
-const stick = () => { const end = Date.now() + 6000;
+const stick = () => { const end = Date.now() + 10000;
 while (Date.now() < end); }</script>"""
 
 # A page that asks before it is left, once the user has worked in it.
@@ -1196,8 +1196,11 @@ def check_sure(env: dict, browser: Browser) -> None:
     text = page(env, "read", *on)
     page(env, "click", ref_of(text, "Get stuck"), *on)
     time.sleep(1)
+    begin = time.monotonic()
     said = page(env, "click", ref_of(text, "Order now"), *on, status=1)
     assert "may have been done" in said, said
+    waited = time.monotonic() - begin
+    assert waited < 8, f"given up after {waited:.1f} s, when it may answer"
     page(env, "wait", "--text", "Get stuck", *on)
     time.sleep(1)
     late = sent_to("known-example.com/mailed?stuck")
