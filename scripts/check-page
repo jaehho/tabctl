@@ -71,6 +71,7 @@ DOCS = "https://docs-example.com"
 # What an address and a name write in other ways, between two ends that
 # are found however the rest is written.
 ODD_ENDS = ("zq", "9k")
+UNCUT = "zq!w… is no cut"
 ODD_SECRET = "zq!w'd(x)~\"&+ é9k"
 SECRETS = (
     "pw bank&Ann",
@@ -270,12 +271,15 @@ document.forms[0].oninput = (e) => {
 # A password in a page and in the ways to write one in an address.
 ODD_SESSION_PAGE = """<!doctype html><title>Hi {pw}</title>
 <input id="seen" value="{pw}"><button aria-label="Forget {pw}">x</button>
-<a id="form">by form</a><a id="low">in small letters</a><a id="raw">raw</a>
+<button id="long">x</button><a id="form">by form</a>
+<a id="low">in small letters</a><a id="raw">raw</a><p id="guess"></p>
 <script>const pw = seen.value;
 const query = new URLSearchParams({ pw }).toString();
 document.querySelector("#form").href = "/x?" + query;
 low.href = "/x?" + query.replace(/%../g, (hex) => hex.toLowerCase());
 raw.href = "/x?" + pw;
+long.ariaLabel = "x".repeat(190) + pw;
+guess.textContent = pw.slice(0, 4) + "… is no cut";
 history.replaceState(null, "", "/session?" + query);</script>"""
 
 # A code that the page sends by itself once it is complete, to a
@@ -1295,7 +1299,18 @@ def check_odd_secret(env: dict, browser: Browser) -> None:
         (Path(env["HOME"]).parent / "log.jsonl").read_text(),
     ]
     browser.close_panel()
-    lines = lines_with("\n".join(said), *ODD_ENDS)
+    assert "x[secret]…" in said[0], said[0]
+    # The page's own "…" does not count, or a password could be guessed
+    # one character at a time.
+    assert UNCUT in said[0], said[0]
+    browser.open_panel()
+    browser.press_in_panel("#switch")
+    wait_for("the switch", lambda: browser.badge() == "", 5)
+    said.append(json.dumps(base.tabctl(env, "ls", "--json"), indent=1))
+    switch_on(browser)
+    said.append(page(env, "read", *on))
+    told = "\n".join(said).replace(UNCUT, "")
+    lines = lines_with(told, *ODD_ENDS)
     assert not lines, lines
 
 

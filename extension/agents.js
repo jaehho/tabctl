@@ -58,12 +58,10 @@ const log = [];
 // The logins that the host holds (src/tabctl/vault.py): {state, count,
 // missed, reason}.
 let vault = { state: "off" };
-// The passwords and codes filled in since agents were switched on, as
-// {site, pattern: whatever way a page or an address writes it}.
-const filled = [];
-// The commands that are being carried out. What they still tell after agents
-// were switched off is told without what was filled in.
-let running = 0;
+// The passwords filled in since Firefox started, and the codes of the last
+// minutes, as {site, whole, begun, until}: a pattern for whatever way a page or
+// an address writes it, one for its beginning, and when it can be forgotten.
+let filled = [];
 
 // --- The switch ---
 
@@ -100,17 +98,10 @@ function switchOff() {
   isOn = false;
   switchedAt = 0;
   worked.clear();
-  forgetFilled();
   browser.webRequest?.onAuthRequired.removeListener(turnAway);
   vault = { state: "off" };
   tellHost({ event: "agents", on: false }, { isSigned: true });
   showState();
-}
-
-function forgetFilled() {
-  if (!isOn && running === 0) {
-    filled.length = 0;
-  }
 }
 
 // Firefox asks for the login of an HTTP server or proxy in a dialog that
@@ -291,17 +282,7 @@ function isSameLook(command, { tabId, address, by, at }) {
 // around an element, which is the page's and stays off the disk. A handler
 // adds to `record` what only it knows: {to, element, around, effect, text,
 // said}.
-async function recorded(...asked) {
-  running++;
-  try {
-    return await carryOut(...asked);
-  } finally {
-    running--;
-    forgetFilled();
-  }
-}
-
-async function carryOut(request, command, handler, args) {
+async function recorded(request, command, handler, args) {
   const record = await describeRequest(command, args);
   const goesOn = isSameLook(command, record);
   let answer;
@@ -490,6 +471,8 @@ async function callPage({ tab, entry, origin }, name, args = {}, document = null
     // page.py waits for checkPage to load it, and asks again.
     throw new Error("Firefox has not loaded this tab yet: `tabctl page wait` does");
   }
+  // Starts with a character that no password goes on with.
+  const cutMark = `\uE000${crypto.randomUUID()}`;
   const run = async () => {
     const [{ documentId }] = await browser.scripting
       .executeScript({
@@ -514,7 +497,7 @@ async function callPage({ tab, entry, origin }, name, args = {}, document = null
       .executeScript({
         target: { tabId: tab.id, documentIds: [documentId] },
         injectImmediately: true,
-        args: [origin, name, { ...args, nextRef: entry.nextRef }],
+        args: [origin, name, { ...args, nextRef: entry.nextRef, cutMark }],
         // The tab may have gone to another site meanwhile.
         func: (expected, call, given) =>
           location.origin === expected && globalThis.tabctlPage
@@ -526,7 +509,7 @@ async function callPage({ tab, entry, origin }, name, args = {}, document = null
     return unlessLeft(tab.id, documentId, call);
   };
   const done = await withTimeout(run(), name);
-  const result = withoutSecrets(done?.result ?? null, tab.url);
+  const result = withoutSecrets(done?.result ?? null, tab.url, cutMark);
   if (result?.error) {
     const { error, element, isUnclear } = result;
     throw Object.assign(new Error(error), { element, isUnclear });
@@ -780,7 +763,7 @@ async function askVault(question) {
 // Keeps text from being told to anyone, wherever the site then shows it. Each
 // character may stand as it is or as an address encodes it, since forms,
 // scripts and Firefox each encode others.
-function keepSecret(text, site) {
+function keepSecret(text, site, lifeMs = Infinity) {
   const said = text.replace(/\s+/g, " ").trim();
   // One of a few letters would be found in every other word.
   if (said.length < SECRET_MIN) {
@@ -797,23 +780,36 @@ function keepSecret(text, site) {
     // page.js quotes a name with its " made '.
     return `(?:${encoded}|${char === '"' ? `["']` : RegExp.escape(char)})`;
   });
-  filled.push({ site, pattern: new RegExp(parts.join(""), "gu") });
+  const whole = parts.join("");
+  const now = Date.now();
+  const others = filled.filter(
+    (one) => one.until > now && !(one.site === site && one.whole === whole),
+  );
+  // Ends anywhere from the shortest secret on, also within a character's code.
+  const rest = parts
+    .slice(SECRET_MIN)
+    .reduceRight((more, part) => `(?:${part}${more})?`, "");
+  const begun = `${parts.slice(0, SECRET_MIN).join("")}${rest}(?:%[\\da-fA-F]{0,2})*`;
+  filled = [...others, { site, whole, begun, until: now + lifeMs }];
 }
 const SECRET_MIN = 4;
+// Longer than any site takes a code.
+const CODE_LIFE_MS = 10 * 60_000;
 
 // told, a value to be told of the page at url, without what was filled in on
 // that site, or on any site with null for url.
-function withoutSecrets(told, url) {
-  if (filled.length === 0) {
-    return told;
-  }
+function withoutSecrets(told, url, cutMark = null) {
   const site = siteOf(url ?? "");
   const patterns = filled
     .filter((secret) => url === null || secret.site === site)
-    .map((secret) => secret.pattern);
+    .map(({ whole, begun }) =>
+      cutMark ? `${whole}|${begun}(?=${cutMark})` : whole,
+    )
+    .map((pattern) => new RegExp(pattern, "gu"));
   const clean = (value) => {
     if (typeof value === "string") {
-      return patterns.reduce((said, one) => said.replace(one, "[secret]"), value);
+      const said = patterns.reduce((s, one) => s.replace(one, "[secret]"), value);
+      return cutMark ? said.replaceAll(cutMark, "…") : said;
     }
     if (Array.isArray(value)) {
       return value.map(clean);
@@ -822,7 +818,7 @@ function withoutSecrets(told, url) {
       ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, clean(v)]))
       : value;
   };
-  return patterns.length > 0 ? clean(told) : told;
+  return patterns.length > 0 || cutMark ? clean(told) : told;
 }
 
 async function logIn({ tabId, user = null }, record) {
@@ -856,7 +852,8 @@ async function logIn({ tabId, user = null }, record) {
     entry.login = { origin, user: fill.user };
     for (const part of ["password", "code"]) {
       if (fill[part]) {
-        keepSecret(fill[part], siteOf(origin));
+        const lifeMs = part === "code" ? CODE_LIFE_MS : Infinity;
+        keepSecret(fill[part], siteOf(origin), lifeMs);
       }
     }
     requireOn();
