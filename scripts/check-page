@@ -316,7 +316,7 @@ COMMENTS_PAGE = f"""<!doctype html><title>Comments</title>
 
 # A page that stops answering for longer than tabctl waits.
 STUCK_PAGE = """<!doctype html><title>Stuck</title>
-<button onclick="setTimeout(stick, 200)">Get stuck</button>
+<button onclick="setTimeout(stick, 1200)">Get stuck</button>
 <button onclick="fetch('/mailed?stuck')">Order now</button><script>
 const stick = () => { const end = Date.now() + 6000;
 while (Date.now() < end); }</script>"""
@@ -1195,7 +1195,7 @@ def check_sure(env: dict, browser: Browser) -> None:
     page(env, "wait", "--text", "Get stuck", *on)
     text = page(env, "read", *on)
     page(env, "click", ref_of(text, "Get stuck"), *on)
-    time.sleep(0.3)
+    time.sleep(1)
     said = page(env, "click", ref_of(text, "Order now"), *on, status=1)
     assert "may have been done" in said, said
     page(env, "wait", "--text", "Get stuck", *on)
@@ -1208,7 +1208,7 @@ def check_sure(env: dict, browser: Browser) -> None:
     print("ok: an action that was given up is not done later")
 
     page(env, "click", ref_of(text, "Get stuck"), *on)
-    time.sleep(0.3)
+    time.sleep(1)
     said = page(env, "go", f"{KNOWN}/second", *on, status=1)
     assert "cannot be told whether something" in said, said
     page(env, "wait", "--text", "Get stuck", *on)
