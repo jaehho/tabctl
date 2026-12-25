@@ -186,13 +186,10 @@ globalThis.tabctlPage ??= (() => {
     return host !== null && isSecret(host);
   }
 
-  // What a cut text ends with. agents.js gives another one with each call and
-  // turns it into "…", so that it can tell a cut from a "…" of the page's.
-  let cutMark = "…";
   // Without the half of a character that a cut may leave.
   const cut = (text, limit) =>
     text.length > limit
-      ? `${text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "")}${cutMark}`
+      ? `${text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "")}…`
       : text;
   // For words of the page that are quoted in tabctl's own: without what
   // would end the quote or turn the rest around.
@@ -1975,7 +1972,6 @@ globalThis.tabctlPage ??= (() => {
   // answers with the number it left off at.
   const numbered = (call) => async (given) => {
     nextRef = Math.max(nextRef, given.nextRef);
-    ({ cutMark } = given);
     for (const place of [window, ...placesIn(document)]) {
       const root = place.document ?? place;
       for (const field of root.querySelectorAll('input[type="password"]')) {
