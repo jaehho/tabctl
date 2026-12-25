@@ -274,9 +274,11 @@ async function describeRequest(command, args) {
   }
   try {
     const opened = await enterTab(tabId, record);
-    if (ref || kind === "press" || args.isRetry) {
+    const isAbout = ref || kind === "press";
+    if (isAbout || args.isRetry) {
       const { result } = await callPage(opened, "look", { ref, kind, key });
-      Object.assign(record, compact(result ?? {}));
+      record.isUserAtWork = result?.isUserAtWork;
+      Object.assign(record, isAbout ? compact(result ?? {}) : {});
     }
   } catch (error) {
     // The handler meets the same problem, and reports it.

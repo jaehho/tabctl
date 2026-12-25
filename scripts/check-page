@@ -1051,6 +1051,16 @@ def check_waiting(env: dict, browser: Browser) -> None:
         reply = ask_socket(env, command, {"tabId": tab, **args})
         assert "the user is at work" in reply.get("error", ""), reply
     page(env, "scroll", "down", "--tab", tab)
+    browser.click_in_page(300, 300)
+    page(env, "go", f"{KNOWN}/form?again", "--tab", tab)
+    page(env, "wait", "--text", "Sign up", "--tab", tab)
+    page(env, "press", "Escape", "--tab", tab)
+    record = (Path(env["HOME"]).parent / "log.jsonl").read_text()
+    entries = [json.loads(line) for line in record.splitlines()]
+    named = [e["element"] for e in entries if "element" in e][-2:]
+    assert named == ["the page"] * 2, named
+    [went] = [e for e in entries if e.get("to", "").endswith("?again")][-1:]
+    assert "element" not in went, went
     replies: list[dict] = []
     scroll = {"tabId": tab, "kind": "scroll", "to": "down"}
     both = [

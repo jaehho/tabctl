@@ -169,11 +169,7 @@ def main() -> int:
 
     if args.finish:
         check_on_main(ROOT)
-        if not is_published(tag, xpi):
-            # Such as a draft, which gh makes before it uploads.
-            draft = ["gh", "release", "delete", tag, "--yes", "--repo", REPO]
-            subprocess.run(draft, capture_output=True, check=False)
-            publish(tag, xpi)
+        finish(tag, xpi)
         announce(args.version, tag, xpi)
         return 0
 
@@ -213,8 +209,8 @@ def main() -> int:
     return 0
 
 
-def is_published(tag: str, xpi: Path) -> bool:
-    """Whether the release is there for all to see, with its file."""
+def find_release(tag: str) -> dict | None:
+    """The release on GitHub, or None where there is none."""
     view = ["gh", "release", "view", tag, "--repo", REPO]
     out = subprocess.run(
         [*view, "--json", "isDraft,assets"],
@@ -222,11 +218,27 @@ def is_published(tag: str, xpi: Path) -> bool:
         text=True,
         check=False,
     )
-    if out.returncode != 0:
-        return False
-    release = json.loads(out.stdout)
-    files = [asset["name"] for asset in release["assets"]]
-    return not release["isDraft"] and xpi.name in files
+    if out.returncode == 0:
+        return json.loads(out.stdout)
+    if "release not found" in out.stderr:
+        return None
+    raise ReleaseError(
+        f"cannot tell whether {tag} is up: {out.stderr.strip()}"
+    )
+
+
+def finish(tag: str, xpi: Path) -> None:
+    """Publish what a run that broke off has not."""
+    release = find_release(tag)
+    if release and not release["isDraft"]:
+        if xpi.name not in [asset["name"] for asset in release["assets"]]:
+            raise ReleaseError(f"{tag} is published without {xpi.name}")
+        return
+    if release:
+        # gh makes a draft before it uploads.
+        draft = ["gh", "release", "delete", tag, "--yes", "--repo", REPO]
+        subprocess.run(draft, check=True)
+    publish(tag, xpi)
 
 
 def publish(tag: str, xpi: Path) -> None:

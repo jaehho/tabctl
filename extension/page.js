@@ -477,6 +477,10 @@ globalThis.tabctlPage ??= (() => {
   }
 
   function describe(element) {
+    if (element === element.ownerDocument.body) {
+      // Its content is the page's text, which stays out of the record.
+      return "the page";
+    }
     const role = roleOf(element);
     const isRow = ["row", "listitem", "article"].includes(role);
     const name =
