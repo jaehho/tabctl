@@ -339,7 +339,35 @@ SLOW_PAGE = """<!doctype html><title>Slow</title>
 <p id="n"></p><script>if (location.search === "?busy") {
 setInterval(() => { n.textContent = Math.random() }, 100) }</script>"""
 
+# Files are mostly chosen behind a button of the page's own.
+UPLOAD_PAGE = """<!doctype html><title>Upload</title>
+<button onclick="cv.click()">Choose your CV</button>
+<div style="display: none"><input type="file" id="cv" aria-label="CV"></div>
+<label>Photos <input type="file" id="photos" multiple hidden></label>
+<input type="file" aria-label="Folder" webkitdirectory>
+<my-chooser hidden></my-chooser>
+<form action="/uploaded" method="post" enctype="multipart/form-data">
+<input type="file" name="plain" aria-label="Plain" required>
+<button>Send it</button></form><p id="log"></p>
+<script>
+const own = document.querySelector("my-chooser");
+own.attachShadow({ mode: "closed" }).innerHTML =
+  '<input type="file" aria-label="Inside">';
+for (const input of [cv, photos]) {
+  input.onchange = async () => {
+    const all = [...input.files];
+    const sums = await Promise.all(all.map(async (file) => {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const total = bytes.reduce((a, b) => (a * 31 + b) % 1000003, 7);
+      return `${file.name}|${file.type}|${file.size}|${total}`;
+    }));
+    log.textContent = `${input.id} got ${sums.join(" and ")}`;
+  };
+}
+</script>"""
+
 PAGES = {
+    "known-example.com/upload": UPLOAD_PAGE,
     "known-example.com/draft": DRAFT_PAGE,
     "known-example.com/comments": COMMENTS_PAGE,
     "known-example.com/slowly": SLOW_PAGE,
@@ -418,7 +446,7 @@ class Site(http.server.BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         host = url.netloc or self.headers["Host"]
         size = int(self.headers.get("Content-Length") or 0)
-        data = self.rfile.read(size).decode()
+        data = self.rfile.read(size).decode(errors="replace")
         # Firefox has errands of its own.
         is_ours = "-example.com" in host or "[" in host
         if is_ours and url.path != "/favicon.ico":
@@ -841,7 +869,7 @@ def check_act(env: dict, _browser: Browser) -> None:
     assert "no choice" in on("select", '"Color"', "Pink", status=1)
     assert "agents do not type" in on("type", "Secret", UNTOLD, status=1)
     on("type", '"Card"', UNTOLD)
-    assert "[e" not in lines_with(text, "Attach")[0], "a file field"
+    assert "tabctl page upload" in on("click", "Attach", status=1)
     assert "100%" in page(env, "scroll", "bottom", "--tab", tab)
     after = page(env, "read", "--tab", tab)
     for line in (
@@ -1040,6 +1068,66 @@ def check_tabs(env: dict, browser: Browser) -> None:
     said = page(env, "click", ref_of(text, "Close me"), *on)
     assert "clicked" in said or "did: click" in said, said
     print("ok: a busy page in the background, and two agents that wait")
+
+
+def check_upload(env: dict, browser: Browser) -> None:
+    """Files reach the page whole, by hidden choosers and by a form."""
+    folder = Path(env["HOME"]) / "to send"
+    folder.mkdir()
+    files = {
+        "cv é.pdf": b"%PDF " + bytes(range(256)) * 3,
+        "one.png": os.urandom(1_500_001),
+        "empty.txt": b"",
+    }
+    for name, data in files.items():
+        (folder / name).write_bytes(data)
+    paths = [folder / name for name in files]
+    link = folder / "link.pdf"
+    link.symlink_to(paths[0])
+
+    def told(path: Path, kind: str) -> str:
+        total = 7
+        for byte in path.read_bytes():
+            total = (total * 31 + byte) % 1000003
+        return f"{path.name}|{kind}|{path.stat().st_size}|{total}"
+
+    tab = open_new(env, f"{KNOWN}/upload")
+    on = ("--tab", tab)
+    text = page(env, "read", *on)
+    cv, photos, plain = (
+        ref_of(text, f'file chooser "{n}') for n in ("CV", "Photos", "Plain")
+    )
+    said = page(env, "upload", cv, paths[0], *on)
+    assert "gave cv é.pdf to" in said, said
+    wanted = f"cv got {told(paths[0], 'application/pdf')}"
+    page(env, "wait", "--text", wanted, *on)
+    assert '= "cv é.pdf"' in page(env, "read", *on)
+    page(env, "upload", photos, paths[1], paths[2], *on)
+    both = f"{told(paths[1], 'image/png')} and {told(paths[2], 'text/plain')}"
+    page(env, "wait", "--text", f"photos got {both}", *on)
+    said = page(env, "upload", plain, paths[1], paths[2], *on, status=1)
+    assert "takes one file" in said, said
+    send = ref_of(text, "Send it")
+    said = page(env, "upload", send, paths[0], *on, status=1)
+    assert "takes no files" in said, said
+    page(env, "upload", plain, folder / "none", *on, status=1)
+    said = page(env, "upload", ref_of(text, "Folder"), link, *on, status=1)
+    assert "takes a folder" in said, said
+    said = page(env, "upload", ref_of(text, "Inside"), link, *on)
+    assert "gave link.pdf to" in said, said
+    page(env, "upload", plain, paths[0], *on)
+    page(env, "click", send, *on)
+    page(env, "wait", "--url", "*/uploaded", *on)
+    sent = sent_to("known-example.com/uploaded")[-1]
+    assert 'filename="cv é.pdf"' in sent and "%PDF" in sent, sent[:500]
+    log = Path(env["HOME"]).parent / "log.jsonl"
+    entries = [json.loads(x) for x in log.read_text().split("\n") if x]
+    named = [e["files"] for e in entries if "files" in e]
+    assert [str(paths[1]), str(paths[2])] in named, named
+    said = browser.open_panel()
+    browser.close_panel()
+    assert 'gave one.png, empty.txt to file chooser "Photos' in said, said
+    print("ok: files are uploaded, by hidden choosers too, and recorded")
 
 
 def check_slow(env: dict, browser: Browser) -> None:
@@ -1481,6 +1569,7 @@ PARTS = {
     "waiting": check_waiting,
     "apart": check_apart,
     "tabs": check_tabs,
+    "upload": check_upload,
     "slow": check_slow,
     "ways": check_ways,
     "login": check_login,

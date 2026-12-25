@@ -97,6 +97,7 @@ tabctl page read --tab 12                  # the page as text, with a reference 
 tabctl page click e7 --tab 12
 tabctl page type e9 'some text' --tab 12   # --append adds to what is there, --enter presses Enter after it
 tabctl page select e4 'Green' --tab 12
+tabctl page upload e5 cv.pdf --tab 12      # gives files to the page's file chooser
 tabctl page press Escape --tab 12          # Escape, Enter and the arrows
 tabctl page scroll down --tab 12           # up, top, bottom, or here e7
 tabctl page login --tab 12                 # with what Bitwarden has saved for that page
@@ -126,7 +127,7 @@ To the agent:
 
 #### The record
 
-Each `tabctl page` command is written down before it is done, and again with how it ended: the time, the session and process it came from, the tab, the address, the control and the result. What was typed is cut to 40 characters, and no page text, password, code or card number that was typed in a card field is in it. `tabctl page log` prints the last day, `--since` and `--until` another time, and `--json` the entries as they are in the file, `/var/log/tabctl/NAME.jsonl`. The button's panel shows the same in short: forms sent, buttons pressed and logins each on a line, and what came between them on one.
+Each `tabctl page` command is written down before it is done, and again with how it ended: the time, the session and process it came from, the tab, the address, the control and the result. Uploaded files are named with their folders. What was typed is cut to 40 characters, and no page text, password, code or card number that was typed in a card field is in it. `tabctl page log` prints the last day, `--since` and `--until` another time, and `--json` the entries as they are in the file, `/var/log/tabctl/NAME.jsonl`. The button's panel shows the same in short: forms sent, buttons pressed, files uploaded and logins each on a line, and what came between them on one.
 
 The file has to be made once, by root. Until then agents work all the same, and the panel says that nothing is written to disk:
 
@@ -148,7 +149,7 @@ What it does not do:
 
 #### What does not work
 
-Clicks and typing are ordinary scripted events, which a site can tell from yours and may ignore; `tabctl` says when nothing on the page changed. Files cannot be uploaded yet. A tab that Firefox has not loaded since it started is loaded when an agent first works in it. Frames from other sites are not read. A question that a page asks in a dialog of Firefox's own (`confirm`) is yours to answer, and holds up what agents can do in that tab. A page that you have worked in and that asks before it is left stays as it is, and so does one whose server wants a login in such a dialog, since those would switch you to that tab. More is in [#9](https://github.com/jaehho/tabctl/issues/9).
+Clicks and typing are ordinary scripted events, which a site can tell from yours and may ignore; `tabctl` says when nothing on the page changed. Files go only into a file chooser that is on the page, at most 100 MB at a time: a page that only takes files dropped on it, or makes its chooser at the click, is for you. A tab that Firefox has not loaded since it started is loaded when an agent first works in it. Frames from other sites are not read. A question that a page asks in a dialog of Firefox's own (`confirm`) is yours to answer, and holds up what agents can do in that tab. A page that you have worked in and that asks before it is left stays as it is, and so does one whose server wants a login in such a dialog, since those would switch you to that tab. More is in [#9](https://github.com/jaehho/tabctl/issues/9).
 
 ## How it works
 

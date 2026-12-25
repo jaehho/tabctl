@@ -7,10 +7,13 @@ only through clean_text and between the two lines of fence_text.
 """
 
 import argparse
+import base64
 import json
+import mimetypes
 import os
 import re
 import secrets
+import stat
 import sys
 import time
 import unicodedata
@@ -45,6 +48,16 @@ ASKS_LOGIN = (
     "the user can fill in"
 )
 USER_WAIT_S = 12
+# A part of a file for Firefox, whose encoded form with the rest of the
+# message stays below 1 MiB.
+PART_BYTES = 600_000
+UPLOAD_LIMIT_MB = 100
+# The types of compressed files, by what mimetypes calls their encoding.
+COMPRESSED = {
+    "gzip": "application/gzip",
+    "bzip2": "application/x-bzip2",
+    "xz": "application/x-xz",
+}
 POLL_S = 0.5
 SLOW_POLL_S = 2
 # Joiners shape words and emoji, so they stay when the rest of their
@@ -125,6 +138,10 @@ def add_page_parser(sub) -> None:
     select = add("select", "choose from a drop-down list")
     select.add_argument("ref", metavar="REF")
     select.add_argument("option", help="the choice's text")
+
+    upload = add("upload", "give files to a file chooser of the page")
+    upload.add_argument("ref", metavar="REF")
+    upload.add_argument("files", type=Path, nargs="+", metavar="FILE")
 
     scroll = add("scroll", "scroll the page, or the part of it around REF")
     scroll.add_argument("to", choices=SCROLLS, help="here: to REF itself")
@@ -216,7 +233,7 @@ def run_page(args: argparse.Namespace, ask: Ask) -> int:
     except TabctlError as error:
         if str(error).startswith("unknown command: page-"):
             raise TabctlError(
-                "the tabctl extension in Firefox is older than `page`"
+                "the tabctl extension in Firefox is older than this command"
             ) from None
         # The extension's errors name elements, in the page's words.
         raise TabctlError(clean_text(str(error))) from None
@@ -423,6 +440,49 @@ def type_text(args: argparse.Namespace, ask: Ask) -> int:
     return report(args, result, describe_act(result))
 
 
+def guess_type(name: str) -> str:
+    """The media type of a file by its name, or an empty string."""
+    kind, encoding = mimetypes.guess_type(name)
+    return (COMPRESSED.get(encoding) if encoding else kind) or ""
+
+
+def upload_files(args: argparse.Namespace, ask: Ask) -> int:
+    # Links are not followed: the page gets the name that was given.
+    paths = [path.absolute() for path in args.files]
+    for path in paths:
+        # A pipe or a device may have no end.
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError(f"not a regular file: {path}")
+    size = sum(path.stat().st_size for path in paths)
+    if size > UPLOAD_LIMIT_MB * 1_000_000:
+        raise ValueError(
+            f"{size / 1e6:.0f} MB: at most {UPLOAD_LIMIT_MB} MB at a time"
+        )
+    upload = secrets.token_hex(8)
+    for number, path in enumerate(paths):
+        data = path.read_bytes()
+        about = {
+            "upload": upload,
+            "file": number,
+            "name": path.name,
+            "type": guess_type(path.name),
+            "size": len(data),
+            "lastModified": int(path.stat().st_mtime * 1000),
+        }
+        # An empty file is one empty part.
+        for start in range(0, max(len(data), 1), PART_BYTES):
+            part = base64.b64encode(data[start : start + PART_BYTES]).decode()
+            ask("page-part", {**about, "part": part})
+    return act_on_page(
+        args,
+        ask,
+        ref=args.ref,
+        upload=upload,
+        count=len(paths),
+        paths=[str(path) for path in paths],
+    )
+
+
 def scroll_page(args: argparse.Namespace, ask: Ask) -> int:
     if args.to == "here" and args.ref is None:
         raise ValueError("scroll here needs a REF")
@@ -543,6 +603,7 @@ def describe_entry(entry: dict) -> str:
         entry.get("key"),
         entry.get("element"),
         json.dumps(text, ensure_ascii=False) if text else None,
+        *entry.get("files", ()),
         f"on {entry['address']}" if "address" in entry else None,
         f"to {entry['to']}" if "to" in entry else None,
         f"-> {entry['result']}" if "result" in entry else None,
@@ -585,6 +646,7 @@ COMMANDS: dict[str, Callable[[argparse.Namespace, Ask], int]] = {
     "select": lambda args, ask: act_on_page(
         args, ask, ref=args.ref, option=args.option
     ),
+    "upload": upload_files,
     "scroll": scroll_page,
     "press": lambda args, ask: act_on_page(
         args, ask, key=args.key, ref=args.ref

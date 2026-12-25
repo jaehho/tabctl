@@ -100,6 +100,7 @@ function switchOff() {
   isOn = false;
   switchedAt = 0;
   worked.clear();
+  uploads.clear();
   forgetFilled();
   browser.webRequest?.onAuthRequired.removeListener(turnAway);
   vault = { state: "off" };
@@ -226,11 +227,13 @@ async function writeFirst(request, entry) {
 // may be written down.
 async function describeRequest(command, args) {
   const { tabId = null, url, kind, key, ref, text, option, user, to, by } = args;
+  const { paths } = args;
   const record = {
     at: Date.now(),
     command: command === "act" ? String(kind) : command,
     tabId,
     by,
+    files: paths?.map((path) => clean(path, ADDRESS_LIMIT)),
     to: url ?? to,
     key: key ?? option ?? user,
     text: kind === "type" ? null : text,
@@ -254,7 +257,7 @@ async function describeRequest(command, args) {
   return record;
 }
 
-const toEntry = ({ command, tabId, address, to, element, key, text }) =>
+const toEntry = ({ command, tabId, address, to, element, key, text, files }) =>
   compact({
     command: clean(command),
     tab: tabId,
@@ -263,6 +266,7 @@ const toEntry = ({ command, tabId, address, to, element, key, text }) =>
     element: clean(element),
     key: clean(key),
     text: clean(text, TYPED_LIMIT),
+    files,
   });
 
 // The last look of each command that waits, {at, writtenAt}, by the command's
@@ -353,6 +357,12 @@ async function carryOut(request, command, handler, args) {
 browser.runtime.onMessage.addListener((message, sender) => {
   if (sender.tab && Number.isFinite(message?.pauseMs)) {
     return new Promise((resolve) => setTimeout(resolve, message.pauseMs));
+  }
+  if (sender.tab && message?.takeFiles) {
+    return takeFiles(message.takeFiles);
+  }
+  if (sender.tab && message?.filesArrived) {
+    return noteArrival(message.filesArrived);
   }
   if (sender.tab && message?.sendsLogin) {
     // Agents may have been switched off meanwhile, or the command given up.
@@ -659,6 +669,9 @@ async function actOnPage({ tabId, ...request }, record) {
   return alone(opened, async () => {
     const { kind, key = "", ref = "" } = request;
     const { result } = await callPage(opened, "act", request);
+    if (!result && kind === "upload" && !uploads.get(request.upload)?.arrived) {
+      throw new Error("the page was left before it got the files: read it again");
+    }
     // Only a page that was unloaded gives no result, so the act was done.
     const done = `did: ${kind} ${key || ref}, and the tab left the page`;
     const { opens, element, around, effect, to, ...told } = result ?? {
@@ -712,6 +725,52 @@ async function goTo({ tabId = null, url }, record) {
     await browser.tabs.update(tabId, { url: href });
     return { ...(await stateOf(tabId)), from: tellTab(opened.tab).url, asked: href };
   });
+}
+
+// --- Files ---
+
+// What an agent is about to upload, by the number its command made up:
+// {files, timer, arrived}. The files' bytes come in parts, since Firefox takes
+// a message of at most 1 MiB from a host.
+const uploads = new Map();
+// Longer than a command waits for the user to be done in the page.
+const UPLOAD_KEPT_MS = 60000;
+
+function takePart({ upload, file, part, ...about }) {
+  if (!isOn) {
+    // The upload that follows is refused, and recorded.
+    return;
+  }
+  if (!uploads.has(upload)) {
+    uploads.set(upload, { files: [], timer: null });
+  }
+  const held = uploads.get(upload);
+  clearTimeout(held.timer);
+  held.timer = setTimeout(() => uploads.delete(upload), UPLOAD_KEPT_MS);
+  held.files[file] ??= { ...about, parts: [] };
+  held.files[file].parts.push(Uint8Array.fromBase64(part));
+}
+
+// The files of an upload, whose bytes are not kept any longer, or null when
+// some are missing: a command that was held up sends the rest too late.
+async function takeFiles({ upload, count }) {
+  const held = uploads.get(upload);
+  const files = Array.from({ length: count }, (_, i) => held?.files[i]);
+  if (held) {
+    held.files = [];
+  }
+  const whole = await Promise.all(
+    files.map(async ({ parts, ...about } = { parts: [] }) => ({
+      ...about,
+      data: await new Blob(parts).arrayBuffer(),
+    })),
+  );
+  return whole.every(({ size, data }) => data.byteLength === size) ? whole : null;
+}
+
+async function noteArrival(upload) {
+  requireOn();
+  uploads.get(upload).arrived = true;
 }
 
 // --- Logging in ---
