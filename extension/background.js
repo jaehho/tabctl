@@ -207,7 +207,8 @@ async function listAll() {
       id: w.id,
       focused: w.focused,
       incognito: w.incognito,
-      title: w.title ?? "",
+      // agents.js
+      title: withoutSecrets(w.title ?? "", null),
     })),
     groups: groups.map(describeGroup),
     tabs: tabs.map(describeTab),

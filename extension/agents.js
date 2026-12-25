@@ -48,7 +48,8 @@ let switchedAt = 0;
 //     asks for the password or a code on a page of its own,
 //   acting: whether an action is running,
 //   actedAt: when an agent last did something there,
-//   asksLogin: whether a page was then not loaded since it wants a login }
+//   asksLogin: whether a page was then not loaded since it wants a login,
+//   sentLogin: whether page.js got as far as sending the login }
 const worked = new Map();
 
 // What agents did, oldest first, as `recorded` writes it down.
@@ -57,8 +58,11 @@ const log = [];
 // missed, reason}.
 let vault = { state: "off" };
 // The passwords and codes filled in since agents were switched on, as
-// {site, forms: how a page or an address may write it}.
+// {site, pattern: whatever way a page or an address writes it}.
 const filled = [];
+// The commands that are being carried out. What they still tell after agents
+// were switched off is told without what was filled in.
+let running = 0;
 
 // --- The switch ---
 
@@ -95,11 +99,17 @@ function switchOff() {
   isOn = false;
   switchedAt = 0;
   worked.clear();
-  filled.length = 0;
+  forgetFilled();
   browser.webRequest?.onAuthRequired.removeListener(turnAway);
   vault = { state: "off" };
   tellHost({ event: "agents", on: false }, { isSigned: true });
   showState();
+}
+
+function forgetFilled() {
+  if (!isOn && running === 0) {
+    filled.length = 0;
+  }
 }
 
 // Firefox asks for the login of an HTTP server or proxy in a dialog that
@@ -280,7 +290,17 @@ function isSameLook(command, { tabId, address, by, at }) {
 // around an element, which is the page's and stays off the disk. A handler
 // adds to `record` what only it knows: {to, element, around, effect, text,
 // said}.
-async function recorded(request, command, handler, args) {
+async function recorded(...asked) {
+  running++;
+  try {
+    return await carryOut(...asked);
+  } finally {
+    running--;
+    forgetFilled();
+  }
+}
+
+async function carryOut(request, command, handler, args) {
   const record = await describeRequest(command, args);
   const goesOn = isSameLook(command, record);
   let answer;
@@ -332,6 +352,10 @@ async function recorded(request, command, handler, args) {
 browser.runtime.onMessage.addListener((message, sender) => {
   if (sender.tab && Number.isFinite(message?.pauseMs)) {
     return new Promise((resolve) => setTimeout(resolve, message.pauseMs));
+  }
+  if (sender.tab && message?.sendsLogin) {
+    entryOf(sender.tab.id).sentLogin = true;
+    return Promise.resolve();
   }
   const panel = browser.runtime.getURL("panel.html");
   if (sender.tab || !sender.url?.startsWith(panel)) {
@@ -404,6 +428,7 @@ function entryOf(tabId) {
       acting: false,
       actedAt: 0,
       asksLogin: false,
+      sentLogin: false,
     });
   }
   return worked.get(tabId);
@@ -495,8 +520,8 @@ async function callPage({ tab, entry, origin }, name, args = {}, document = null
   const done = await withTimeout(run(), name);
   const result = withoutSecrets(done?.result ?? null, tab.url);
   if (result?.error) {
-    const { error, element } = result;
-    throw Object.assign(new Error(error), { element });
+    const { error, element, isUnclear } = result;
+    throw Object.assign(new Error(error), { element, isUnclear });
   }
   if (result?.nextRef) {
     entry.nextRef = Math.max(entry.nextRef, result.nextRef);
@@ -744,21 +769,27 @@ async function askVault(question) {
   return answer.fill;
 }
 
-// Keeps text from being told to anyone, wherever the site then shows it.
+// Keeps text from being told to anyone, wherever the site then shows it. Each
+// character may stand as it is or as an address encodes it, since forms,
+// scripts and Firefox each encode others.
 function keepSecret(text, site) {
-  const encoded = encodeURIComponent(text);
-  const forms = [
-    text,
-    text.replace(/\s+/g, " ").trim(),
-    encoded,
-    encoded.replaceAll("%20", "+"),
-    encodeURI(text),
-  ];
-  filled.push({
-    site,
-    // One of a few letters would be found in every other word.
-    forms: [...new Set(forms)].filter((form) => form.length >= SECRET_MIN),
+  const said = text.replace(/\s+/g, " ").trim();
+  // One of a few letters would be found in every other word.
+  if (said.length < SECRET_MIN) {
+    return;
+  }
+  const parts = [...said].map((char) => {
+    const encoded = [...new TextEncoder().encode(char)]
+      .map((byte) => `%${byte.toString(16).padStart(2, "0")}`)
+      .join("")
+      .replace(/[a-f]/g, (digit) => `[${digit}${digit.toUpperCase()}]`);
+    if (char === " ") {
+      return `(?:\\s|\\+|${encoded})+`;
+    }
+    // page.js quotes a name with its " made '.
+    return `(?:${char === '"' ? `["']` : RegExp.escape(char)}|${encoded})`;
   });
+  filled.push({ site, pattern: new RegExp(parts.join(""), "gu") });
 }
 const SECRET_MIN = 4;
 
@@ -769,12 +800,12 @@ function withoutSecrets(told, url) {
     return told;
   }
   const site = siteOf(url ?? "");
-  const forms = filled
+  const patterns = filled
     .filter((secret) => url === null || secret.site === site)
-    .flatMap((secret) => secret.forms);
+    .map((secret) => secret.pattern);
   const clean = (value) => {
     if (typeof value === "string") {
-      return forms.reduce((said, form) => said.replaceAll(form, "[secret]"), value);
+      return patterns.reduce((said, one) => said.replace(one, "[secret]"), value);
     }
     if (Array.isArray(value)) {
       return value.map(clean);
@@ -783,7 +814,7 @@ function withoutSecrets(told, url) {
       ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, clean(v)]))
       : value;
   };
-  return forms.length > 0 ? clean(told) : told;
+  return patterns.length > 0 ? clean(told) : told;
 }
 
 async function logIn({ tabId, user = null }, record) {
@@ -816,12 +847,19 @@ async function logIn({ tabId, user = null }, record) {
       }
     }
     requireOn();
+    entry.sentLogin = false;
     const { result } = await callPage(
       opened,
       "fillLogin",
-      { ...fill, to },
+      { ...fill, to, wants },
       documentId,
     );
+    if (result === null && !entry.sentLogin) {
+      const error =
+        "the page was left as the login was filled in, and may have sent it " +
+        "by itself: read the page before trying again";
+      throw Object.assign(new Error(error), { isUnclear: true });
+    }
     const names = { user: "user name", password: "password", code: "code" };
     const what = wants.map((part) => names[part]).join(" and ");
     const done = `filled in the saved ${what} of ${fill.user} and sent the form, once`;

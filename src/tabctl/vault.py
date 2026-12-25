@@ -297,15 +297,30 @@ def pack_logins(entries: list[dict]) -> tuple[list[dict], bytes]:
     return known, bytes(secrets)
 
 
+def end_with(command: str) -> None:
+    """Run an rbw command that has nothing to say, if it can be."""
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        subprocess.run(
+            ["rbw", command],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=LOCK_TIMEOUT_S,
+        )
+
+
 def write_logins(out) -> None:
     """Read the logins from rbw and write them to the file `out`: a
     line of JSON, then the passwords. If rbw was locked, it is again."""
     if shutil.which("rbw") is None:
         raise VaultError("rbw, the Bitwarden client it needs, is missing")
     was_locked = run_rbw("unlocked").returncode != 0
+    is_asking = False
     try:
         if was_locked:
+            is_asking = True
             unlocked = run_rbw("unlock")
+            is_asking = False
             if unlocked.returncode != 0:
                 raise VaultError(explain_failure(unlocked, "be unlocked"))
         entries, missed = read_rbw()
@@ -315,14 +330,13 @@ def write_logins(out) -> None:
         out.flush()
     finally:
         if was_locked:
-            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                subprocess.run(
-                    ["rbw", "lock"],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    check=False,
-                    timeout=LOCK_TIMEOUT_S,
-                )
+            # The window that asks belongs to rbw-agent and outlives
+            # `unlock`. What is typed there later would unlock the vault
+            # with no time limit, so that agent is ended; `lock` starts
+            # another.
+            if is_asking:
+                end_with("stop-agent")
+            end_with("lock")
 
 
 def quit_once(*_) -> None:
