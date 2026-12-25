@@ -1745,12 +1745,13 @@ globalThis.tabctlPage ??= (() => {
     );
     // Many pages enable their button only once the fields are filled in.
     await pause(LOOK_MS);
-    await browser.runtime.sendMessage({ sendsLogin: true });
+    const { isLeaving } = await browser.runtime.sendMessage({ sendsLogin: true });
     form?.removeEventListener("submit", noteSent, true);
     button ??= form ? null : looseButton(last, enabledBefore);
     const isBarred = button !== null && isDisabled(button);
     if (
       isSent ||
+      isLeaving ||
       !last.isConnected ||
       isDisabled(last) ||
       (secrets.length > 0 && secrets.every((field) => field.value === "")) ||

@@ -49,7 +49,8 @@ let switchedAt = 0;
 //   acting: whether an action is running,
 //   actedAt: when an agent last did something there,
 //   asksLogin: whether a page was then not loaded since it wants a login,
-//   sentLogin: whether page.js got as far as sending the login }
+//   sentLogin: whether page.js got as far as sending the login,
+//   isLeaving: whether the tab has asked for another page since the fill }
 const worked = new Map();
 
 // What agents did, oldest first, as `recorded` writes it down.
@@ -354,8 +355,9 @@ browser.runtime.onMessage.addListener((message, sender) => {
     return new Promise((resolve) => setTimeout(resolve, message.pauseMs));
   }
   if (sender.tab && message?.sendsLogin) {
-    entryOf(sender.tab.id).sentLogin = true;
-    return Promise.resolve();
+    const entry = entryOf(sender.tab.id);
+    entry.sentLogin = !entry.isLeaving;
+    return Promise.resolve({ isLeaving: entry.isLeaving });
   }
   const panel = browser.runtime.getURL("panel.html");
   if (sender.tab || !sender.url?.startsWith(panel)) {
@@ -429,6 +431,7 @@ function entryOf(tabId) {
       actedAt: 0,
       asksLogin: false,
       sentLogin: false,
+      isLeaving: false,
     });
   }
   return worked.get(tabId);
@@ -847,13 +850,22 @@ async function logIn({ tabId, user = null }, record) {
       }
     }
     requireOn();
-    entry.sentLogin = false;
+    Object.assign(entry, { sentLogin: false, isLeaving: false });
+    // A script can send the form without an event that page.js would see.
+    const noteLeaving = () => {
+      entry.isLeaving = true;
+    };
+    browser.webRequest.onBeforeRequest.addListener(noteLeaving, {
+      urls: ["<all_urls>"],
+      types: ["main_frame"],
+      tabId,
+    });
     const { result } = await callPage(
       opened,
       "fillLogin",
       { ...fill, to, wants },
       documentId,
-    );
+    ).finally(() => browser.webRequest?.onBeforeRequest.removeListener(noteLeaving));
     if (result === null && !entry.sentLogin) {
       const error =
         "the page was left as the login was filled in, and may have sent it " +

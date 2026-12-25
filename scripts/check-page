@@ -1274,15 +1274,15 @@ def check_odd_secret(env: dict, browser: Browser) -> None:
 
 def check_sending_page(env: dict, _browser: Browser) -> None:
     """A page that sends a code by itself is not made to do it again."""
-    for how, status in (("", 1), ("?own", 1), ("?quiet", 1), ("?plain", 0)):
+    for how in ("", "?own", "?quiet", "?plain"):
         tab = open_new(env, f"{MAIL}/sending{how}")
         before = len(Site.loads)
         said = page(
             env,
             *("login", "--user", "ann@mail-example.com", "--tab", tab),
-            status=status,
+            status=1,
         )
-        assert ("by itself" if status else "once") in said, (how, said)
+        assert "by itself" in said, (how, said)
         time.sleep(1)
         sent = sent_to("mail-example.com/slow", before)
         assert len(sent) == 1 and re.search(r"otp=\d{6}", sent[0]), (how, sent)
