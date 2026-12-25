@@ -1081,7 +1081,7 @@ globalThis.tabctlPage ??= (() => {
     }
     const link = reached.find((e) => e.matches(":any-link"));
     const address = link ? addressOf(link) : null;
-    if (link && !/^(https?|javascript):/.test(address)) {
+    if (link && !(/^(https?|javascript):/.test(address) && URL.canParse(address))) {
       const to = cut(plain(address), SAID_LIMIT);
       return { error: `the link leads out of the page, to "${to}"` };
     }
@@ -1503,23 +1503,26 @@ globalThis.tabctlPage ??= (() => {
   const isFor = (field, use) =>
     (field.getAttribute("autocomplete") ?? "").split(/\s+/).includes(use);
 
-  function shownFields() {
+  function seenFields() {
     // Of the page itself and its components, not of its frames.
     const roots = [
       document,
       ...placesIn(document).filter((place) => place.ownerDocument === document),
     ];
     return roots
-      .flatMap((root) => [...root.querySelectorAll("input")])
+      .flatMap((root) => [...root.querySelectorAll("input, textarea")])
       .filter((e) => {
         const { width, height } = e.getBoundingClientRect();
         const isSeen = e.checkVisibility({
           opacityProperty: true,
           visibilityProperty: true,
         });
-        return isSeen && width > 1 && height > 1 && !isDisabled(e) && !e.readOnly;
+        return isSeen && width > 1 && height > 1;
       });
   }
+
+  const shownFields = () =>
+    seenFields().filter((e) => !isDisabled(e) && !e.readOnly);
 
   // What of a login the page asks for: {user, password, codes, form}, each
   // null or a field of it, or {error}.
@@ -1596,37 +1599,40 @@ globalThis.tabctlPage ??= (() => {
       found.codes && "code",
     ].filter(Boolean);
 
-  // What may name another machine: 1.2.3.4, db.example, //db, 16909060, ::1,
-  // but not db or db:3306.
-  const PLACE = /[.\u3002\uff0e\uff61]|\/\/|^\s*(\d+|0x[\da-f]+)\s*$|:(?!\d{1,5}\s*$)/i;
+  // What may name another machine: db.example, //db, ::1, or 1.2.3.4 as one
+  // number, but neither db:3306 nor "Acme Inc.".
+  const PLACE =
+    /^\S*[.\u3002%]\S*$|^\S*\/\/|^(\d{8,10}|0x[\da-f]+|0[0-7]{8,11})(?=$|[:/])|^\S*:(?!\d{1,5}$)/i;
+  const LOCAL = /^(localhost|127(\.\d+){3}|\[::1\])(:\d{1,5})?$/i;
+
+  function namesPlace(value) {
+    const said = value.normalize("NFKC").trim();
+    return PLACE.test(said) && !LOCAL.test(said);
+  }
 
   // A field that says where the login goes on to, as the pages of database
   // and mail clients have: the site itself then sends the password there, and
-  // a link can have filled the field in.
+  // a link can have filled the field in. Script-driven pages have it outside
+  // the form.
   function findPlace(login, user) {
     const last = login.password ?? login.codes?.[0];
     if (!last) {
       return null;
     }
-    const others = last.form
-      ? [...last.form.elements]
-      : [...last.getRootNode().querySelectorAll("input, textarea")].filter(
-          (e) => !e.form && e.checkVisibility(),
-        );
-    const field = others.find(
+    const types = ["text", "search", "url", "tel", "number", "textarea"];
+    const field = [...(last.form?.elements ?? []), ...seenFields()].find(
       (e) =>
-        (e.localName === "textarea" ||
-          (e.localName === "input" &&
-            ["text", "search", "url", "tel", "number"].includes(e.type))) &&
-        ![login.user, ...(login.codes ?? [])].includes(e) &&
-        !e.matches(":disabled") &&
+        types.includes(e.type) &&
+        e !== login.user &&
+        !isFor(e, "username") &&
+        !isSecret(e) &&
         e.value.toLowerCase() !== user.toLowerCase() &&
-        PLACE.test(e.value),
+        namesPlace(e.value),
     );
     return field
       ? {
           error:
-            `${describe(field)} in the login form says "` +
+            `${describe(field)} beside the login says "` +
             `${cut(plain(squash(field.value)), SAID_LIMIT)}", where the site ` +
             "may send the password on to: empty that field, or leave this " +
             "login to the user",
@@ -1745,13 +1751,20 @@ globalThis.tabctlPage ??= (() => {
     );
     // Many pages enable their button only once the fields are filled in.
     await pause(LOOK_MS);
-    const { isLeaving } = await browser.runtime.sendMessage({ sendsLogin: true });
+    const { isOver, isLeaving } = await browser.runtime.sendMessage({
+      sendsLogin: true,
+    });
     form?.removeEventListener("submit", noteSent, true);
     button ??= form ? null : looseButton(last, enabledBefore);
     const isBarred = button !== null && isDisabled(button);
+    if (isSent || isLeaving) {
+      return { byItself: true, changed: true };
+    }
+    if (isOver) {
+      empty();
+      return { error: "the login was stopped, so it was emptied and not sent" };
+    }
     if (
-      isSent ||
-      isLeaving ||
       !last.isConnected ||
       isDisabled(last) ||
       (secrets.length > 0 && secrets.every((field) => field.value === "")) ||

@@ -355,9 +355,14 @@ browser.runtime.onMessage.addListener((message, sender) => {
     return new Promise((resolve) => setTimeout(resolve, message.pauseMs));
   }
   if (sender.tab && message?.sendsLogin) {
-    const entry = entryOf(sender.tab.id);
-    entry.sentLogin = !entry.isLeaving;
-    return Promise.resolve({ isLeaving: entry.isLeaving });
+    // Agents may have been switched off meanwhile, or the command given up.
+    const entry = worked.get(sender.tab.id);
+    const isOver = !entry?.acting;
+    const isLeaving = Boolean(entry?.isLeaving);
+    if (!isOver) {
+      entry.sentLogin = !isLeaving;
+    }
+    return Promise.resolve({ isOver, isLeaving });
   }
   const panel = browser.runtime.getURL("panel.html");
   if (sender.tab || !sender.url?.startsWith(panel)) {
@@ -787,10 +792,10 @@ function keepSecret(text, site) {
       .join("")
       .replace(/[a-f]/g, (digit) => `[${digit}${digit.toUpperCase()}]`);
     if (char === " ") {
-      return `(?:\\s|\\+|${encoded})+`;
+      return "(?:\\s|\\+|%(?:20|09|0[aAdD]))+";
     }
     // page.js quotes a name with its " made '.
-    return `(?:${char === '"' ? `["']` : RegExp.escape(char)}|${encoded})`;
+    return `(?:${encoded}|${char === '"' ? `["']` : RegExp.escape(char)})`;
   });
   filled.push({ site, pattern: new RegExp(parts.join(""), "gu") });
 }
@@ -839,7 +844,8 @@ async function logIn({ tabId, user = null }, record) {
       /^javascript:/i.test(to) ||
       (to.startsWith("https://") && siteOf(to) === siteOf(origin));
     if (!isFine) {
-      throw new Error(`the login form goes to another site: ${to}`);
+      const goal = webOriginOf(to) ? to : "it has no web address";
+      throw new Error(`the login form goes to another site: ${goal}`);
     }
     const before = entry.login?.origin === origin ? entry.login.user : null;
     const fill = await askVault({ origin, user: user ?? before, wants });
@@ -850,6 +856,7 @@ async function logIn({ tabId, user = null }, record) {
       }
     }
     requireOn();
+    record.effect = "login";
     Object.assign(entry, { sentLogin: false, isLeaving: false });
     // A script can send the form without an event that page.js would see.
     const noteLeaving = () => {
@@ -866,7 +873,8 @@ async function logIn({ tabId, user = null }, record) {
       { ...fill, to, wants },
       documentId,
     ).finally(() => browser.webRequest?.onBeforeRequest.removeListener(noteLeaving));
-    if (result === null && !entry.sentLogin) {
+    const { sentLogin, isLeaving } = entry;
+    if (result === null && !sentLogin && !isLeaving) {
       const error =
         "the page was left as the login was filled in, and may have sent it " +
         "by itself: read the page before trying again";
@@ -874,8 +882,12 @@ async function logIn({ tabId, user = null }, record) {
     }
     const names = { user: "user name", password: "password", code: "code" };
     const what = wants.map((part) => names[part]).join(" and ");
-    const done = `filled in the saved ${what} of ${fill.user} and sent the form, once`;
-    Object.assign(record, { effect: "login", said: done });
+    const sent =
+      result?.byItself || !sentLogin
+        ? "the page went on by itself, so the form was not sent again"
+        : "sent the form, once";
+    const done = `filled in the saved ${what} of ${fill.user} and ${sent}`;
+    record.said = done;
     return {
       changed: result?.changed ?? true,
       ...(await stateAfter(tabId, done)),
