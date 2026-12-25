@@ -14,7 +14,7 @@ Needs Firefox 140 or later and Python 3.11 or later, with nothing beyond the sta
 make install   # tabctl and tabctl-native-host in ~/.local/bin, and Firefox's native host manifest
 ```
 
-Then, once, install the extension: download `tabctl-X.Y.Z.xpi` from the [latest release](https://github.com/jaehho/tabctl/releases/latest), open about:addons in Firefox, choose Install Add-on From File… in the gear menu and pick it. Mozilla signs it, so any Firefox takes it, and Firefox updates it by itself from then on: it checks `updates.json` in this repository once a day (about:addons, gear menu, Check for Updates does it now). `make install` writes `~/.mozilla/native-messaging-hosts/dev.jaeho.tabctl.json`, which tells Firefox where `tabctl-native-host` is; Firefox reads it from there even when its profiles live under `~/.config/mozilla`.
+Then, once, install the extension: download `tabctl-X.Y.Z.xpi` from the [latest release](https://github.com/jaehho/tabctl/releases/latest), open about:addons in Firefox, choose Install Add-on From File… in the gear menu and pick it. Mozilla signs it, so any Firefox takes it, and Firefox updates it by itself from then on: it checks `updates.json` in this repository once a day (about:addons, gear menu, Check for Updates does it now). It installs an update while agents are off and the button's panel is empty, and otherwise when it next starts. `make install` writes `~/.mozilla/native-messaging-hosts/dev.jaeho.tabctl.json`, which tells Firefox where `tabctl-native-host` is; Firefox reads it from there even when its profiles live under `~/.config/mozilla`.
 
 `tabctl` runs this checkout as it is, so a `git pull` or a merge takes effect at the next call. `TABCTL_SRC` points it at another tree.
 

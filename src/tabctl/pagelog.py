@@ -33,6 +33,10 @@ class LogError(Exception):
     """An entry cannot be written."""
 
 
+class LateError(LogError):
+    """What is to be written down has already been given up."""
+
+
 def find_log() -> Path:
     return LOG_DIR / f"{pwd.getpwuid(os.getuid()).pw_name}.jsonl"
 

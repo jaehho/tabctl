@@ -48,6 +48,8 @@ let switchedAt = 0;
 //     asks for the password or a code on a page of its own,
 //   acting: whether an action is running,
 //   actedAt: when an agent last did something there,
+//   hasBegun: whether page.js got as far as the action itself,
+//   doneAt: when an action there was last done,
 //   isOwn: whether tabctl opened it,
 //   asksLogin: whether a page was then not loaded since it wants a login,
 //   sentLogin: whether page.js got as far as sending the login,
@@ -220,6 +222,9 @@ async function writeFirst(request, entry) {
   });
   clearTimeout(timer);
   waitingEntries.delete(request);
+  if (answer.isLate) {
+    throw new Error("the command had already been given up, so nothing was done");
+  }
   logProblem = answer.error ?? null;
 }
 
@@ -310,10 +315,10 @@ async function carryOut(request, command, handler, args) {
   const record = await describeRequest(command, args);
   const goesOn = isSameLook(command, record);
   let answer;
-  if (!goesOn) {
-    await writeFirst(request, toEntry(record));
-  }
   try {
+    if (!goesOn) {
+      await writeFirst(request, toEntry(record));
+    }
     record.said = null;
     answer = { result: await handler(args, record) };
     record.result = "done";
@@ -364,6 +369,13 @@ browser.runtime.onMessage.addListener((message, sender) => {
   }
   if (sender.tab && message?.filesArrived) {
     return noteArrival(message.filesArrived);
+  }
+  if (sender.tab && message?.begins) {
+    const entry = worked.get(sender.tab.id);
+    if (entry) {
+      entry.hasBegun = true;
+    }
+    return Promise.resolve();
   }
   if (sender.tab && message?.sendsLogin) {
     // Agents may have been switched off meanwhile, or the command given up.
@@ -454,6 +466,8 @@ function entryOf(tabId) {
       login: null,
       acting: false,
       actedAt: 0,
+      hasBegun: false,
+      doneAt: 0,
       isOwn: false,
       asksLogin: false,
       sentLogin: false,
@@ -500,17 +514,18 @@ async function stateAfter(tabId, done) {
   return state ? { done, ...state } : { done: `${done}, and the tab was closed` };
 }
 
-// Runs one of page.js's functions in the tab's top document, or in the
-// document given and in no other, and returns {result, documentId}; the
-// result is null when the page was unloaded before it had one.
 // What Firefox says only when no script has run (its ext-tabs-base.js).
 const isReplaced = (error) => /^Invalid documentId/.test(error.message);
 const NOT_LET_IN = /Missing host permission/;
 const REPLACED = "the page had just changed, and nothing was done: read it again";
 
+// Runs one of page.js's functions in the tab's top document, or in the
+// document given and in no other, and returns {result, documentId}; the
+// result is null when the page was unloaded before it had one.
 async function callPage({ tab, entry, origin }, name, args = {}, document = null) {
   if (origin === null) {
-    throw new Error(`the tab shows ${tab.url}, which tabctl cannot enter`);
+    const error = `the tab shows ${tab.url}, which tabctl cannot enter`;
+    throw Object.assign(new Error(error), { isShut: true });
   }
   if (tab.discarded) {
     // page.py waits for checkPage to load it, and asks again.
@@ -531,11 +546,11 @@ async function callPage({ tab, entry, origin }, name, args = {}, document = null
         }
         // The access to all sites was given with the switch.
         if (NOT_LET_IN.test(error.message)) {
-          throw new Error(
+          const shut =
             "Firefox shows something there that no extension can read: an " +
-              "error page, as when the site did not answer, a PDF, JSON or " +
-              "a page of Mozilla's own",
-          );
+            "error page, as when the site did not answer, a PDF, JSON or " +
+            "a page of Mozilla's own";
+          throw Object.assign(new Error(shut), { isShut: true });
         }
         throw error;
       });
@@ -563,12 +578,12 @@ async function callPage({ tab, entry, origin }, name, args = {}, document = null
   };
   const done = await withTimeout(run(), name);
   const result = withoutSecrets(done?.result ?? null, tab.url);
+  if (result?.nextRef) {
+    entry.nextRef = Math.max(entry.nextRef, result.nextRef);
+  }
   if (result?.error) {
     const { error, element, isUnclear } = result;
     throw Object.assign(new Error(error), { element, isUnclear });
-  }
-  if (result?.nextRef) {
-    entry.nextRef = Math.max(entry.nextRef, result.nextRef);
   }
   return { result, documentId: done?.documentId ?? null };
 }
@@ -663,7 +678,7 @@ async function checkPage({ tabId, text = null }, record) {
   try {
     ({ result: page } = await callPage(opened, "read"));
   } catch (error) {
-    problem = error.message;
+    problem = error.message === REPLACED ? null : error.message;
   }
   const before = entry.checked;
   entry.checked = page && numberOf(entry, page);
@@ -694,10 +709,19 @@ async function actOnPage({ tabId, ...request }, record) {
   const opened = await enterTab(tabId, record);
   return alone(opened, async () => {
     const { kind, key = "", ref = "" } = request;
+    const { entry } = opened;
+    entry.hasBegun = false;
     const { result } = await callPage(opened, "act", request);
     if (!result && kind === "upload" && !uploads.get(request.upload)?.arrived) {
       throw new Error("the page was left before it got the files: read it again");
     }
+    if (!result && !entry.hasBegun) {
+      const error =
+        "the page was left, perhaps before the action: read the page before " +
+        "trying again";
+      throw Object.assign(new Error(error), { isUnclear: true });
+    }
+    entry.doneAt = Date.now();
     // Only a page that was unloaded gives no result, so the act was done.
     const done = `did: ${kind} ${key || ref}, and the tab left the page`;
     const { opens, element, around, effect, to, ...told } = result ?? {
@@ -740,9 +764,13 @@ async function goTo({ tabId = null, url }, record) {
   }
   const opened = await enterTab(tabId, record);
   return alone(opened, async () => {
-    const mayGo = opened.entry.isOwn || opened.tab.discarded;
+    const { entry, tab } = opened;
+    const mayGo = entry.isOwn || tab.discarded;
+    // Such as a PDF that an agent's click has opened: nothing of the user's is
+    // in it as long as they have not been in the tab since.
+    const isUntouched = !tab.active && tab.lastAccessed < entry.doneAt;
     const { result } = await callPage(opened, "readyToLeave").catch((error) => {
-      if (mayGo) {
+      if (mayGo || (error.isShut && isUntouched)) {
         return {};
       }
       throw new Error(

@@ -31,6 +31,7 @@ import tempfile
 import threading
 import time
 import traceback
+import zipfile
 from datetime import datetime
 from html import escape
 from pathlib import Path
@@ -321,6 +322,17 @@ STUCK_PAGE = """<!doctype html><title>Stuck</title>
 const stick = () => { const end = Date.now() + 10000;
 while (Date.now() < end); }</script>"""
 
+# Editors whose page is busy, or left, as soon as something is selected.
+EDITOR_PAGE = """<!doctype html><title>Letter</title>
+<div contenteditable aria-label="Letter">Dear</div><script>
+const letter = document.querySelector("div");
+letter.onfocus = () => {
+  if (location.search === "?leaves") location = "/second";
+  const end = Date.now() + (location.search === "?stuck" ? 4500 : 0);
+  while (Date.now() < end);
+};
+letter.oninput = () => navigator.sendBeacon("/mailed?typed");</script>"""
+
 # A page that asks before it is left, once the user has worked in it.
 DRAFT_PAGE = """<!doctype html><title>Draft</title>
 <textarea aria-label="Draft" style="width: 500px; height: 400px"></textarea>
@@ -380,6 +392,9 @@ PAGES = {
 <iframe src="/draft" style="position: fixed; inset: 0; width: 100%;
 height: 100%"></iframe>""",
     "known-example.com/stuck": STUCK_PAGE,
+    "known-example.com/letter": EDITOR_PAGE,
+    "known-example.com/to-cut": """<!doctype html><title>To cut</title>
+<a href="/cut">Broken link</a>""",
     "known-example.com/comments": COMMENTS_PAGE,
     "known-example.com/slowly": SLOW_PAGE,
     "known-example.com/burning": BURNING_PAGE,
@@ -1208,6 +1223,16 @@ def check_sure(env: dict, browser: Browser) -> None:
     page(env, "click", ref_of(text, "Order now"), *on)
     time.sleep(0.5)
     assert len(sent_to("known-example.com/mailed?stuck")) == 1, Site.loads
+    editors = {"stuck": "may have been done", "leaves": "perhaps before"}
+    for how, told in editors.items():
+        tab = open_new(env, f"{KNOWN}/letter?{how}")
+        text = page(env, "read", "--tab", tab)
+        letter = ref_of(text, "Letter")
+        said = page(env, "type", letter, "Hello", "--tab", tab, status=1)
+        assert told in said, (how, said)
+        time.sleep(3)
+        typed = sent_to("known-example.com/mailed?typed")
+        assert not typed, f"typed after it was given up: {how}"
     print("ok: an action that was given up is not done later")
 
     page(env, "click", ref_of(text, "Get stuck"), *on)
@@ -1222,7 +1247,65 @@ def check_sure(env: dict, browser: Browser) -> None:
     browser.click_in_page(300, 300)
     said = page(env, "go", f"{KNOWN}/second", *on, status=1)
     assert "it would ask them before it is left" in said, said
+    done = base.tabctl(env, "open", f"{KNOWN}/to-cut", "--new", "--json")
+    on = ("--tab", done["tab"]["id"])
+    page(env, "wait", "--text", "Broken link", *on)
+    base.tabctl(env, "open", f"{KNOWN}/second", "--new")
+    page(env, "click", ref_of(page(env, "read", *on), "Broken link"), *on)
+    time.sleep(1.5)
+    page(env, "go", f"{KNOWN}/to-cut", *on)
     print("ok: a tab is not sent on over what the user has not saved")
+
+
+def check_update(env: dict, browser: Browser) -> None:
+    """An update waits while agents are on or the panel has a list."""
+    browser.reload_extension()
+    wait_for("agents to be off", lambda: browser.badge() == "", 15)
+    offer_update(env, browser, "98.0")
+    wait_for("the update", lambda: read_version(browser) == "98.0", 15)
+    wait_for(
+        "tabctl to be back",
+        lambda: base.run_tabctl(env, "ls").returncode == 0,
+        15,
+    )
+    switch_on(browser)
+    open_new(env, f"{KNOWN}/second")
+    offer_update(env, browser, "99.0")
+    time.sleep(3)
+    assert read_version(browser) == "98.0", read_version(browser)
+    page(env, "ls")
+    print("ok: an update comes at once, but not into agents' work")
+
+
+ADDONS = (
+    "const { AddonManager } = ChromeUtils.importESModule("
+    "'resource://gre/modules/AddonManager.sys.mjs');"
+)
+
+
+def read_version(browser: Browser) -> str:
+    return browser.run(
+        ADDONS + "return AddonManager.getAddonByID('tabctl@jaeho.dev')"
+        ".then((addon) => addon.version)"
+    )
+
+
+def offer_update(env: dict, browser: Browser, version: str) -> None:
+    """Hand Firefox this tree's extension as a newer version."""
+    xpi = Path(env["HOME"]).parent / f"tabctl-{version}.xpi"
+    with zipfile.ZipFile(xpi, "w") as archive:
+        for file in (base.ROOT / "extension").iterdir():
+            data = file.read_bytes()
+            if file.name == "manifest.json":
+                manifest = json.loads(data) | {"version": version}
+                data = json.dumps(manifest).encode()
+            archive.writestr(file.name, data)
+    browser.run(
+        ADDONS + "return IOUtils.getFile(arguments[0])"
+        ".then((file) => AddonManager.getInstallForFile(file))"
+        ".then((install) => { install.install().catch(() => {}); })",
+        str(xpi),
+    )
 
 
 def check_ways(env: dict, _browser: Browser) -> None:
@@ -1625,6 +1708,7 @@ PARTS = {
     "leaks": check_leaks,
     "panel": check_panel,
     "record": check_record,
+    "update": check_update,
 }
 
 

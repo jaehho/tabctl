@@ -116,7 +116,8 @@ class Host(unittest.TestCase):
             )
             # Nothing more can be written for a command that has ended.
             host.say(event)
-            self.assertIn("error", host.hear())
+            late = {"logged": request["id"], "isLate": True}
+            self.assertEqual(host.hear(), late)
         self.assertEqual(len(read_log(self.log)), 2)
 
     def test_an_extension_from_before_agents_is_named(self):

@@ -935,7 +935,11 @@ globalThis.tabctlPage ??= (() => {
         attributes: true,
       });
     }
-    await action();
+    if (isLate()) {
+      throw new Error("the page was busy for too long");
+    }
+    browser.runtime.sendMessage({ begins: true });
+    action();
     await pause(NOTICE_MS);
     observer.disconnect();
     return changed || document.URL !== url || look() !== before;
@@ -1265,7 +1269,8 @@ globalThis.tabctlPage ??= (() => {
     );
   }
 
-  async function setRichText(element, text, append) {
+  // The place in a rich editor where text then goes.
+  async function selectText(element, append) {
     element.focus({ preventScroll: true });
     const selection = element.ownerDocument.getSelection();
     const range = element.ownerDocument.createRange();
@@ -1277,6 +1282,10 @@ globalThis.tabctlPage ??= (() => {
     selection.addRange(range);
     // Editors learn of the selection from an event that comes later.
     await pause(50);
+    return range;
+  }
+
+  function writeRichText(element, range, text) {
     const typing = {
       bubbles: true,
       cancelable: true,
@@ -1324,13 +1333,10 @@ globalThis.tabctlPage ??= (() => {
     const done = `typed into ${describe(element)}`;
     const rich = element.isContentEditable;
     const wanted = append && !rich ? element.value + text : text;
-    const act = () => {
-      if (rich) {
-        return setRichText(element, text, append);
-      }
-      setText(element, wanted);
-    };
-    await watching(element, act);
+    const range = rich && (await selectText(element, append));
+    await watching(element, () =>
+      rich ? writeRichText(element, range, text) : setText(element, wanted),
+    );
     const form = FORMS[element.type];
     if (!rich && form && element.value === "" && wanted !== "") {
       return { error: `${describe(element)} takes ${form}` };
@@ -1852,7 +1858,7 @@ globalThis.tabctlPage ??= (() => {
     if (isSent || isLeaving) {
       return { byItself: true, changed: true };
     }
-    if (isOver) {
+    if (isOver || isLate()) {
       empty();
       return { error: "the login was stopped, so it was emptied and not sent" };
     }
@@ -1934,9 +1940,13 @@ globalThis.tabctlPage ??= (() => {
   // what follows an action is that action's, and none while the user is at
   // work there, whose focus it would take.
   let acting = false;
+  // When agents.js stops waiting for the call that is under way. A page that
+  // was busy may only then get to act, when the agent has been told that it did
+  // not answer and may have done it again.
+  let until = 0;
+  const isLate = () => Date.now() > until;
+
   const whenFree = (task) => async (given) => {
-    // A page that was busy gets here late, when the agent has been told that
-    // it did not answer and may have done it again.
     if (Date.now() > given.until) {
       return { error: "the page was busy for too long" };
     }
@@ -1951,6 +1961,7 @@ globalThis.tabctlPage ??= (() => {
       return { error: "the user is at work in this page: try again shortly" };
     }
     acting = true;
+    ({ until } = given);
     try {
       return await task(given);
     } finally {

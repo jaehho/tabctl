@@ -32,7 +32,13 @@ from tabctl import __version__
 from tabctl.channel import Channel
 from tabctl.client import warn_of_effect
 from tabctl.model import parse_listing
-from tabctl.pagelog import LogError, describe_caller, find_log, write_entry
+from tabctl.pagelog import (
+    LateError,
+    LogError,
+    describe_caller,
+    find_log,
+    write_entry,
+)
 from tabctl.rules import plan_tab_steps, read_rules, step_request
 from tabctl.vault import Vault, close_memory
 
@@ -132,7 +138,7 @@ class PageLog:
     def begin(self, request_id: object, entry: dict) -> None:
         """Write what the extension is about to do for a request."""
         if request_id not in self._callers:
-            raise LogError("the command has already been answered")
+            raise LateError("the command has already been answered")
         self._write(request_id, {**entry, **self._callers[request_id]})
 
     def end(self, request_id: int, entry: dict | None) -> None:
@@ -302,6 +308,10 @@ def heed_signed(
         request_id = message.get("request")
         try:
             log.begin(request_id, message["entry"])
+        except LateError:
+            # Without a record agents go on, but not with what the agent
+            # may have done again since.
+            send({"logged": request_id, "isLate": True})
         except LogError as error:
             send({"logged": request_id, "error": str(error)})
         else:
