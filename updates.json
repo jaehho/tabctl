@@ -36,6 +36,11 @@
           "version": "0.7.1",
           "update_link": "https://github.com/jaehho/tabctl/releases/download/v0.7.1/tabctl-0.7.1.xpi",
           "update_hash": "sha256:9258d961116621fa75f45a1baea8fd05f12bb1abe8f27a7c300fff1bef5672c6"
+        },
+        {
+          "version": "0.8.0",
+          "update_link": "https://github.com/jaehho/tabctl/releases/download/v0.8.0/tabctl-0.8.0.xpi",
+          "update_hash": "sha256:1d9539f993c23eb36af4630558dd7277861e4fb19bd96d2f2383cbe87b2f4090"
         }
       ]
     }
