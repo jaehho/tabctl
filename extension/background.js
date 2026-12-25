@@ -10,19 +10,42 @@ const RETRY_MS = { first: 1000, max: 60000 };
 
 let retryMs = RETRY_MS.first;
 let port = null;
+// The signed channel (channel.js) of the port, once the host has said hello.
+let channel = null;
+// Signing takes a moment, and what is sent and what comes keep their order.
+let sending = Promise.resolve();
+let receiving = Promise.resolve();
 
 function connect() {
   const native = browser.runtime.connectNative(HOST);
   port = native;
-  native.onMessage.addListener((message) => receive(native, message));
+  native.onMessage.addListener((message) => {
+    receiving = receiving
+      .then(() => receive(native, message))
+      .catch((error) => console.warn("tabctl: message:", error.message));
+  });
   native.onDisconnect.addListener((gone) => {
     console.warn("tabctl: host gone:", gone.error?.message ?? "closed");
     if (port === native) {
       port = null;
+      channel = null;
+      loseHost(); // agents.js
     }
     setTimeout(connect, retryMs);
     retryMs = Math.min(retryMs * 2, RETRY_MS.max);
   });
+}
+
+// Whether there was a host to tell. isSigned is for what concerns agents.
+function tellHost(message, { isSigned = false } = {}) {
+  const [to, by] = [port, channel];
+  if (!to || (isSigned && !by)) {
+    return false;
+  }
+  sending = sending
+    .then(async () => to.postMessage(isSigned ? await by.seal(message) : message))
+    .catch((error) => console.warn("tabctl: cannot tell the host:", error.message));
+  return true;
 }
 
 // Firefox reports a tab that open has just made at about:blank until
@@ -57,11 +80,7 @@ browser.tabs.onUpdated.addListener(
     if (url === undefined) {
       return;
     }
-    try {
-      port?.postMessage({ event: "url", tabId });
-    } catch (error) {
-      console.warn("tabctl: cannot tell the host:", error.message);
-    }
+    tellHost({ event: "url", tabId });
   },
   { properties: ["url", "status"] },
 );
@@ -88,20 +107,58 @@ function addressOf(tab) {
   return tab.url === "about:blank" ? (opening.get(tab.id) ?? tab.url) : tab.url;
 }
 
-async function receive(port, message) {
-  if (message.hello !== undefined) {
-    retryMs = RETRY_MS.first;
+// Settles once the message is known and in hand, not when it is answered.
+async function receive(from, message) {
+  if (from !== port) {
     return;
   }
-  const { id, cmd, args } = message;
-  try {
-    const handler = HANDLERS[cmd];
-    if (!handler) {
-      throw new Error(`unknown command: ${cmd}`);
+  if (message.hello !== undefined) {
+    retryMs = RETRY_MS.first;
+    if (!channel && message.key) {
+      channel = makeChannel(message.key);
+      tellHost({ event: "hello" }, { isSigned: true });
     }
-    port.postMessage({ id, ok: true, result: await handler(args ?? {}) });
+    return;
+  }
+  if (message.sealed === undefined) {
+    answer(message);
+    return;
+  }
+  const known = await channel?.unseal(message);
+  if (!known) {
+    console.warn("tabctl: a message that is not the host's");
+  } else if (known.cmd) {
+    answerPage(known);
+  } else {
+    const fill = known.fill && (await channel.reveal(known.fill));
+    heedHost({ ...known, fill }); // agents.js
+  }
+}
+
+async function answerPage({ id, cmd, args }) {
+  // agents.js
+  const reply = Object.hasOwn(PAGE_HANDLERS, cmd)
+    ? await recorded(id, cmd.replace("page-", ""), PAGE_HANDLERS[cmd], args ?? {})
+    : { error: `unknown command: ${cmd}` };
+  tellHost({ id, ok: reply.error === undefined, ...reply }, { isSigned: true });
+}
+
+async function answer({ id, cmd, args }) {
+  try {
+    const handler = Object.hasOwn(HANDLERS, cmd) ? HANDLERS[cmd] : null;
+    if (!handler) {
+      // A host that knows of `tabctl page` signs what it asks for it.
+      throw new Error(
+        cmd.startsWith("page-")
+          ? "tabctl's native host is older than the extension: it is a new " +
+              "one once Firefox has been restarted"
+          : `unknown command: ${cmd}`,
+      );
+    }
+    const result = await handler(args ?? {});
+    tellHost({ id, ok: true, result });
   } catch (error) {
-    port.postMessage({ id, ok: false, error: String(error.message ?? error) });
+    tellHost({ id, ok: false, error: String(error.message ?? error) });
   }
 }
 
@@ -342,13 +399,18 @@ async function groupTabs({ tabIds, groupId, windowId, ...properties }) {
 }
 
 function describeTab(t) {
+  // agents.js
+  const { url = "", title = "" } = withoutSecrets(
+    { url: t.url, title: t.title },
+    t.url,
+  );
   return {
     id: t.id,
     windowId: t.windowId,
     index: t.index,
     groupId: t.groupId ?? -1,
-    url: t.url ?? "",
-    title: t.title ?? "",
+    url,
+    title,
     active: t.active,
     pinned: t.pinned,
     lastAccessed: t.lastAccessed ?? 0,

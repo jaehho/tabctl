@@ -41,6 +41,9 @@ PREFS = {
     "toolkit.telemetry.reportingpolicy.firstRun": False,
     "app.update.disabledForTesting": True,
     "browser.tabs.groups.enabled": True,
+    # Mozilla's own Linux build greets a new profile with its terms of
+    # use, in a window that keeps every other tab from being shown.
+    "termsofuse.bypassNotification": True,
 }
 
 

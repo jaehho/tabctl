@@ -36,4 +36,5 @@ max-doc-length = 72
 [tool.ruff.lint.per-file-ignores]
 # The command line prints: that is its interface.
 "src/tabctl/cli.py" = ["T201"]
+"src/tabctl/page.py" = ["T201"]
 "scripts/*" = ["T201", "PLR2004"]

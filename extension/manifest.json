@@ -2,19 +2,33 @@
   "manifest_version": 3,
   "name": "tabctl",
   "version": "0.6.1",
-  "description": "Lets the tabctl command list, focus, open and group Firefox tabs.",
+  "description": "Lets the tabctl command list, focus, open and group Firefox tabs, and read and act in them while you have agents switched on.",
   "browser_specific_settings": {
     "gecko": {
       "id": "tabctl@jaeho.dev",
       "update_url": "https://raw.githubusercontent.com/jaehho/tabctl/main/updates.json",
       "strict_min_version": "140.0",
       "data_collection_permissions": {
-        "required": ["none"]
+        "required": ["none"],
+        "optional": ["websiteContent"]
       }
     }
   },
-  "permissions": ["nativeMessaging", "tabs", "tabGroups"],
+  "permissions": ["nativeMessaging", "publicSuffix", "scripting", "tabs", "tabGroups"],
+  "optional_permissions": ["webRequest", "webRequestBlocking"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "action": {
+    "default_title": "Agents are switched off",
+    "default_icon": "icon.svg",
+    "default_area": "navbar",
+    "default_popup": "panel.html"
+  },
+  "commands": {
+    "_execute_action": {
+      "description": "Show what agents did, and the switch for them"
+    }
+  },
   "background": {
-    "scripts": ["background.js"]
+    "scripts": ["channel.js", "agents.js", "background.js"]
   }
 }

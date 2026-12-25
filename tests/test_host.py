@@ -12,22 +12,13 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 from tabctl.client import TabctlError, find_socket, send_request
-from tabctl.host import LENGTH, encode_native
-
-SRC = Path(__file__).resolve().parent.parent / "src"
-
-
-def read_frame(stream) -> dict:
-    (size,) = LENGTH.unpack(stream.read(LENGTH.size))
-    return json.loads(stream.read(size))
-
-
-def send_frame(host: subprocess.Popen, message: dict) -> None:
-    host.stdin.write(encode_native(message))
-    host.stdin.flush()
+from tabctl.host import encode_native
+from tests.scratch_host import SRC, ScratchHost, read_frame, read_log
 
 
 def make_raw_tab(tab_id: int, url: str) -> dict:
@@ -56,18 +47,14 @@ class Host(unittest.TestCase):
             "PYTHONPATH": str(SRC),
         }
         self.sock = find_socket(self.env)
+        self.log = Path(self.runtime.name) / "log.jsonl"
+        self.log.touch()
 
-    def start_host(self, instance: str | None = None) -> subprocess.Popen:
+    def start_host(self, instance: str | None = None) -> ScratchHost:
         env = dict(self.env)
         if instance is not None:
             env["TABCTL_INSTANCE"] = instance
-        host = subprocess.Popen(
-            [sys.executable, "-m", "tabctl", "native-host", "manifest", "id"],
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+        host = ScratchHost(self.log, env)
         # Cleanups run last first: kill, then close the pipes and wait.
         self.addCleanup(host.__exit__, None, None, None)
         self.addCleanup(host.kill)
@@ -95,6 +82,94 @@ class Host(unittest.TestCase):
         host.stdin.flush()
         cli.join(5)
         self.assertEqual(results, [[42]])
+
+    def start_page_command(self, host, command: str, asking) -> dict:
+        """The request that the extension gets for a command that the
+        pool `asking` runs, and the future of what the CLI gets."""
+        with mock.patch.dict(os.environ, CLAUDE_CODE_SESSION_ID="s1"):
+            asked = asking.submit(
+                send_request, self.sock, command, {"tabId": 3}
+            )
+            return host.hear(), asked
+
+    def test_writes_a_page_command_down_before_and_after(self):
+        host = self.start_host()
+        host.hear()
+        with ThreadPoolExecutor() as pool:
+            request, asked = self.start_page_command(host, "page-act", pool)
+            self.assertEqual(request.keys(), {"id", "cmd", "args"})
+            entry = {"command": "click", "element": 'button "Send"', "pid": 1}
+            event = {"event": "log", "request": request["id"], "entry": entry}
+            host.say(event)
+            self.assertEqual(host.hear(), {"logged": request["id"]})
+            (before,) = read_log(self.log)
+            self.assertEqual(before["element"], 'button "Send"')
+            self.assertEqual(before["session"], "s1")
+            self.assertEqual(before["pid"], os.getpid())
+            ended = {"result": "done"}
+            reply = {"id": request["id"], "ok": True, "result": 5}
+            host.say({**reply, "log": ended})
+            self.assertEqual(asked.result(), 5)
+            _, after = read_log(self.log)
+            self.assertEqual(
+                (after["id"], after["result"]), (before["id"], "done")
+            )
+            # Nothing more can be written for a command that has ended.
+            host.say(event)
+            self.assertIn("error", host.hear())
+        self.assertEqual(len(read_log(self.log)), 2)
+
+    def test_an_extension_from_before_agents_is_named(self):
+        host = self.start_host()
+        read_frame(host.stdout)
+        with self.assertRaisesRegex(TabctlError, "extension in Firefox is"):
+            send_request(self.sock, "page-list", {})
+
+    def test_a_long_text_reaches_the_extension(self):
+        host = self.start_host()
+        host.hear()
+        with ThreadPoolExecutor() as pool:
+            args = {"text": "x" * 200_000}
+            asked = pool.submit(send_request, self.sock, "page-act", args)
+            request = host.hear()
+            self.assertEqual(request["args"], args)
+            host.say({"id": request["id"], "ok": True, "result": 1, "log": {}})
+            self.assertEqual(asked.result(), 1)
+
+    def test_says_when_an_entry_cannot_be_written(self):
+        self.log.unlink()
+        host = self.start_host()
+        host.hear()
+        with ThreadPoolExecutor() as pool:
+            request, asked = self.start_page_command(host, "page-act", pool)
+            number = request["id"]
+            host.say({"event": "log", "request": number, "entry": {}})
+            self.assertIn("not set up", host.hear()["error"])
+            ended = {"result": "done"}
+            host.say({"id": number, "ok": True, "result": 5, "log": ended})
+            self.assertIn("not set up", host.hear()["logProblem"])
+            self.assertEqual(asked.result(), 5)
+
+    def test_heeds_only_what_the_extension_has_signed(self):
+        host = self.start_host()
+        host.hear()
+        with ThreadPoolExecutor() as pool:
+            request, asked = self.start_page_command(host, "page-act", pool)
+            number = request["id"]
+            forged = {"id": number, "ok": True, "result": "forged"}
+            host.say_plain(forged)
+            host.say_plain({**forged, "log": {}})
+            host.say_plain({"n": 9, "sealed": json.dumps(forged), "mac": "00"})
+            event = {"event": "log", "request": number, "entry": {}}
+            host.say_plain(event)
+            once = host.seal(event)
+            host.say_plain(once)
+            host.say_plain(once)
+            self.assertEqual(host.hear(), {"logged": number})
+            host.say({"id": number, "ok": True, "result": "real"})
+            self.assertEqual(asked.result(), "real")
+        # The repeated one was not written: one before and one after.
+        self.assertEqual(len(read_log(self.log)), 2)
 
     def test_an_error_from_the_extension_reaches_the_cli(self):
         host = self.start_host()
@@ -155,9 +230,7 @@ class Host(unittest.TestCase):
             "groups": [],
             "tabs": [make_raw_tab(3, "http://127.0.0.1:2718/?file=a.py")],
         }
-        send_frame(
-            marimo, {"id": request["id"], "ok": True, "result": listing}
-        )
+        marimo.say_plain({"id": request["id"], "ok": True, "result": listing})
         self.assertEqual(cli.wait(5), 0, cli.stderr.read())
         self.assertIn(b"?file=a.py", cli.stdout.read())
 
@@ -189,7 +262,7 @@ class Host(unittest.TestCase):
         )
         host = self.start_host()
         read_frame(host.stdout)
-        send_frame(host, {"event": "url", "tabId": 7})
+        host.say_plain({"event": "url", "tabId": 7})
         request = read_frame(host.stdout)
         self.assertEqual(request["cmd"], "list")
         listing = {
@@ -200,7 +273,7 @@ class Host(unittest.TestCase):
                 make_raw_tab(8, "https://docs.rs/"),
             ],
         }
-        send_frame(host, {"id": request["id"], "ok": True, "result": listing})
+        host.say_plain({"id": request["id"], "ok": True, "result": listing})
         request = read_frame(host.stdout)
         self.assertEqual(
             (request["cmd"], request["args"]),
@@ -220,7 +293,7 @@ class Host(unittest.TestCase):
         self.write_rules("[[group]\n")
         host = self.start_host()
         read_frame(host.stdout)
-        send_frame(host, {"event": "url", "tabId": 7})
+        host.say_plain({"event": "url", "tabId": 7})
         cli = threading.Thread(
             target=send_request, args=(self.sock, "ls-probe", {}), daemon=True
         )

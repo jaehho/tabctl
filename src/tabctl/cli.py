@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import time
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -20,6 +21,7 @@ from tabctl.model import (
     parse_group,
     parse_listing,
 )
+from tabctl.page import add_page_parser, run_page
 from tabctl.rules import (
     default_rules_path,
     describe_step,
@@ -130,6 +132,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_dry_run(apply)
     add_json(apply)
 
+    add_page_parser(sub)
+
     # Firefox runs the host with the manifest's path and the
     # extension's id as arguments; neither is needed.
     host = sub.add_parser("native-host", help=argparse.SUPPRESS)
@@ -204,13 +208,24 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
     try:
-        return run_command(args, find_socket(os.environ, args.instance))
+        socket_path = find_socket(os.environ, args.instance)
+        if args.command == "page":
+            status = run_page(args, partial(send_request, socket_path))
+        else:
+            status = run_command(args, socket_path)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # What reads the output, such as `head`, has had enough. Python
+        # writes the rest when it exits, which would fail again.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 1
     except TabctlError as error:
         print(f"tabctl: {error}", file=sys.stderr)
         return 1
     except (OSError, ValueError, TypeError) as error:
         print(f"tabctl: {error}", file=sys.stderr)
         return 1
+    return status
 
 
 def run_command(args: argparse.Namespace, socket_path: Path) -> int:

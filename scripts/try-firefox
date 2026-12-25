@@ -1,0 +1,30 @@
+#!/bin/sh
+# Open this tree's extension, unsigned, in a Firefox window with a profile
+# of its own, beside the Firefox you use. It opens a window: run it
+# yourself, not from a test.
+#
+# Usage: scripts/try-firefox [FIREFOX ARGUMENTS]
+# Then: TABCTL_INSTANCE=try scripts/tabctl-live page ls
+#
+# The native host manifest is the installed one (`make install`). Its
+# launcher runs the tree in TABCTL_SRC, which Firefox passes on to it.
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+profile="${XDG_CACHE_HOME:-$HOME/.cache}/tabctl-try"
+firefox=$(command -v firefox-developer-edition || command -v firefox-nightly) || {
+  echo "try-firefox: needs Developer Edition or Nightly, which take unsigned add-ons" >&2
+  exit 1
+}
+
+mkdir -p "$profile/extensions"
+printf '%s' "$root/extension" > "$profile/extensions/tabctl@jaeho.dev"
+cat > "$profile/user.js" <<'PREFS'
+user_pref("xpinstall.signatures.required", false);
+user_pref("extensions.autoDisableScopes", 0);
+user_pref("extensions.enabledScopes", 15);
+user_pref("browser.shell.checkDefaultBrowser", false);
+PREFS
+
+export TABCTL_SRC="$root" TABCTL_INSTANCE=try
+exec "$firefox" --no-remote --name tabctl-try --profile "$profile" "$@"

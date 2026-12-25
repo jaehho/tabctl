@@ -1,0 +1,53 @@
+:root {
+  color-scheme: light dark;
+  font: menu;
+}
+body {
+  margin: 1em;
+  width: 26em;
+}
+p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1em;
+}
+#lead {
+  font-weight: bold;
+}
+#vault:not(:empty) {
+  margin-top: 0.6em;
+}
+h2 {
+  margin: 1.2em 0 0;
+  font-size: 1em;
+}
+section > ul {
+  max-height: 18em;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+}
+ul {
+  list-style: none;
+}
+details ul {
+  padding-inline-start: 1em;
+}
+li {
+  margin-top: 0.6em;
+}
+small {
+  display: block;
+  overflow: hidden;
+  opacity: 0.8;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+li button {
+  margin-top: 0.3em;
+}
