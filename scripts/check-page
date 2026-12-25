@@ -342,7 +342,7 @@ while (Date.now() < end); }</script>"""
 
 # A checkbox of the site's own drawing, whose label is mostly a link.
 TERMS_PAGE = """<!doctype html><title>Terms</title><style>
-input { opacity: 0; position: absolute }</style><label>
+[type=checkbox] { opacity: 0; position: absolute }</style><label>
 <input type="checkbox" onchange="log.textContent = 'ticked ' + this.checked">
 I agree to <a href="/second">all of the very long terms of use</a></label>
 <p id="log"></p>
