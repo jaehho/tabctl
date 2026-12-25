@@ -30,8 +30,15 @@ from pathlib import Path
 
 from tabctl import __version__
 from tabctl.channel import Channel
+from tabctl.client import warn_of_effect
 from tabctl.model import parse_listing
-from tabctl.pagelog import LogError, describe_caller, find_log, write_entry
+from tabctl.pagelog import (
+    LateError,
+    LogError,
+    describe_caller,
+    find_log,
+    write_entry,
+)
 from tabctl.rules import plan_tab_steps, read_rules, step_request
 from tabctl.vault import Vault, close_memory
 
@@ -43,6 +50,8 @@ REPLY_TIMEOUT_S = 4.0
 PAGE_TIMEOUT_S = 14.0
 # What Firefox takes in one message from a host.
 REQUEST_LIMIT = 1024 * 1024
+# Firefox hangs up on a longer one; this leaves room for the seal.
+FRAME_LIMIT = 1024 * 1024 - 1024
 PAGE_PREFIX = "page-"
 
 
@@ -131,7 +140,7 @@ class PageLog:
     def begin(self, request_id: object, entry: dict) -> None:
         """Write what the extension is about to do for a request."""
         if request_id not in self._callers:
-            raise LogError("the command has already been answered")
+            raise LateError("the command has already been answered")
         self._write(request_id, {**entry, **self._callers[request_id]})
 
     def end(self, request_id: int, entry: dict | None) -> None:
@@ -141,9 +150,11 @@ class PageLog:
         if entry is not None:
             self._write(request_id, entry)
 
-    def switch(self, *, is_on: bool) -> None:
-        """Write that the user has switched agents on or off."""
-        self._write(0, {"command": f"switched {'on' if is_on else 'off'}"})
+    def switch(self, *, is_on: bool, missed: int | None = None) -> None:
+        """Write that the user has switched agents on or off, and how
+        many entries before this one could not be written."""
+        entry = {"command": f"switched {'on' if is_on else 'off'}"}
+        self._write(0, entry | ({"missed": missed} if missed else {}))
 
     def _write(self, request_id: object, entry: dict) -> None:
         now = datetime.now().astimezone()
@@ -186,15 +197,18 @@ async def answer_request(
     except TimeoutError:
         result = "unclear"
         error = f"Firefox did not answer within {timeout:g} s"
+        error += warn_of_effect(command)
         reply = {"ok": False, "error": error}
     except OSError as error:
         reply = {"ok": False, "error": f"cannot reach Firefox: {error}"}
+    except ValueError as error:
+        reply = {"ok": False, "error": f"bad request: {error}"}
     if is_page:
         unsaid = {"result": result, "said": reply.get("error")}
         try:
             log.end(request_id, reply.pop("log", unsaid))
         except LogError as error:
-            relay.tell({"logProblem": str(error)})
+            relay.tell({"logProblem": str(error), "isMissed": True})
     return reply
 
 
@@ -280,6 +294,13 @@ def send_native(channel: Channel, message: dict) -> None:
     )
     if "fill" in message:
         message = {**message, "fill": channel.hide(message["fill"])}
+    # Checked before it is sealed, which counts it as sent. A sealed
+    # message is JSON within JSON.
+    # NaN and Infinity are no JSON, and Firefox hangs up on them too.
+    body = json.dumps(message, allow_nan=False)
+    size = len(body if is_plain else json.dumps(body))
+    if size > FRAME_LIMIT:
+        raise ValueError(f"{size} bytes are too many for one message")
     out = message if is_plain else channel.seal(message)
     sys.stdout.buffer.write(encode_native(out))
     sys.stdout.buffer.flush()
@@ -300,6 +321,10 @@ def heed_signed(
         request_id = message.get("request")
         try:
             log.begin(request_id, message["entry"])
+        except LateError:
+            # Without a record agents go on, but not with what the agent
+            # may have done again since.
+            send({"logged": request_id, "isLate": True})
         except LogError as error:
             send({"logged": request_id, "error": str(error)})
         else:
@@ -307,10 +332,12 @@ def heed_signed(
     elif event == "agents":
         problem = None
         try:
-            log.switch(is_on=message.get("on") is True)
+            log.switch(
+                is_on=message.get("on") is True, missed=message.get("missed")
+            )
         except LogError as error:
             problem = str(error)
-        send({"logProblem": problem})
+        send({"logProblem": problem, "isMissed": problem is not None})
         vault.heed(message)
     elif event == "login":
         vault.heed(message)

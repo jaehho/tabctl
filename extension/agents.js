@@ -15,8 +15,9 @@ const ACCESS = {
 // All that one command may wait for stays below the host's PAGE_TIMEOUT_S
 // (src/tabctl/host.py), so a page that does not answer is reported as such.
 const PAGE_TIMEOUT_MS = 3000;
-// A page of many thousand rows takes seconds to read.
-const READ_TIMEOUT_MS = 8000;
+// A page of many thousand rows takes seconds to read, and so do large files to
+// reach a page.
+const LONG_TIMEOUT_MS = 8000;
 const VAULT_TIMEOUT_MS = 1000;
 // By when the host says that it has begun to read the logins.
 const VAULT_ACK_MS = 3000;
@@ -36,6 +37,10 @@ let isOn = false;
 let stopped = null;
 // Why the record on disk is not being written.
 let logProblem = null;
+// How many entries the record misses since agents were switched on, and how
+// many of them no later entry has told of yet.
+let missed = 0;
+let untold = 0;
 let switchedAt = 0;
 
 // The tabs agents have worked in since they were switched on, by tab id: {
@@ -48,10 +53,16 @@ let switchedAt = 0;
 //     asks for the password or a code on a page of its own,
 //   acting: whether an action is running,
 //   actedAt: when an agent last did something there,
+//   hasBegun: whether page.js got as far as the action itself,
+//   doneAt: when an action there was last done,
+//   isOwn: whether tabctl opened it,
 //   asksLogin: whether a page was then not loaded since it wants a login,
 //   sentLogin: whether page.js got as far as sending the login,
 //   isLeaving: whether the tab has asked for another page since the fill }
 const worked = new Map();
+// Where references begin in a tab that agents have not worked in, above those
+// from before agents were last switched off.
+let firstRef = 1;
 
 // What agents did, oldest first, as `recorded` writes it down.
 const log = [];
@@ -76,7 +87,8 @@ async function switchOn() {
   vault = { state: "loading" };
   stopped = null;
   logProblem = null;
-  if (!tellHost({ event: "agents", on: true }, { isSigned: true })) {
+  missed = 0;
+  if (!tellHost({ event: "agents", on: true, missed: untold }, { isSigned: true })) {
     logProblem = "tabctl's command on this computer is not running or too old";
     vault = { state: "failed", reason: logProblem };
   }
@@ -99,12 +111,13 @@ async function switchOn() {
 function switchOff() {
   isOn = false;
   switchedAt = 0;
+  firstRef = Math.max(firstRef, ...[...worked.values()].map((e) => e.nextRef));
   worked.clear();
   uploads.clear();
   forgetFilled();
   browser.webRequest?.onAuthRequired.removeListener(turnAway);
   vault = { state: "off" };
-  tellHost({ event: "agents", on: false }, { isSigned: true });
+  tellHost({ event: "agents", on: false, missed: untold }, { isSigned: true });
   showState();
 }
 
@@ -200,6 +213,7 @@ const clean = (words, limit = SAID_LIMIT) =>
   );
 
 const waitingEntries = new Map();
+const AT_WORK = "the user is at work in this page: try again shortly";
 
 const compact = (entry) =>
   Object.fromEntries(
@@ -208,7 +222,10 @@ const compact = (entry) =>
 
 // Has the host write to disk what is about to be done, and waits until it is
 // there. Where it cannot be written, the panel says so and the work goes on.
-async function writeFirst(request, entry) {
+async function writeFirst(request, about) {
+  const telling = untold;
+  untold = 0;
+  const entry = compact({ ...about, missed: telling || null });
   let timer;
   const answer = await new Promise((resolve) => {
     waitingEntries.set(request, resolve);
@@ -219,7 +236,21 @@ async function writeFirst(request, entry) {
   });
   clearTimeout(timer);
   waitingEntries.delete(request);
+  if (answer.isLate || answer.error) {
+    untold += telling;
+  }
+  if (answer.isLate) {
+    throw new Error("the command had already been given up, so nothing was done");
+  }
   logProblem = answer.error ?? null;
+  if (answer.error) {
+    noteMissed();
+  }
+}
+
+function noteMissed() {
+  missed++;
+  untold++;
 }
 
 // What a command asks for. A look at the page tells the element's name, what
@@ -243,9 +274,11 @@ async function describeRequest(command, args) {
   }
   try {
     const opened = await enterTab(tabId, record);
-    if (ref || kind === "press") {
+    const isAbout = ref || kind === "press";
+    if (isAbout || args.isRetry) {
       const { result } = await callPage(opened, "look", { ref, kind, key });
-      Object.assign(record, compact(result ?? {}));
+      record.isUserAtWork = result?.isUserAtWork;
+      Object.assign(record, isAbout ? compact(result ?? {}) : {});
     }
   } catch (error) {
     // The handler meets the same problem, and reports it.
@@ -257,12 +290,17 @@ async function describeRequest(command, args) {
   return record;
 }
 
+// Any other address than one of the web is in the page's own words.
+const goalOf = (to) =>
+  !to || webOriginOf(to) ? to : (URL.parse(to)?.protocol ?? "no known address");
+
 const toEntry = ({ command, tabId, address, to, element, key, text, files }) =>
   compact({
     command: clean(command),
     tab: tabId,
     address: clean(address, ADDRESS_LIMIT),
-    to: clean(to, ADDRESS_LIMIT),
+    // Where a scroll goes is a direction.
+    to: clean(command === "scroll" ? to : goalOf(to), ADDRESS_LIMIT),
     element: clean(element),
     key: clean(key),
     text: clean(text, TYPED_LIMIT),
@@ -307,12 +345,18 @@ async function recorded(...asked) {
 
 async function carryOut(request, command, handler, args) {
   const record = await describeRequest(command, args);
+  // The user may switch agents off while this runs, and looks for it then.
+  const wasOn = isOn;
+  if (args.isRetry && record.isUserAtWork) {
+    // The first try is in the record.
+    return { error: AT_WORK, log: null };
+  }
   const goesOn = isSameLook(command, record);
   let answer;
-  if (!goesOn) {
-    await writeFirst(request, toEntry(record));
-  }
   try {
+    if (!goesOn) {
+      await writeFirst(request, toEntry(record));
+    }
     record.said = null;
     answer = { result: await handler(args, record) };
     record.result = "done";
@@ -324,7 +368,7 @@ async function carryOut(request, command, handler, args) {
     record.element ??= error.element;
   }
   const { address, to, element, around, effect, result, said } = record;
-  if (isOn && !["check", "list"].includes(command)) {
+  if (wasOn && !["check", "list"].includes(command)) {
     log.push({
       ...toEntry(record),
       at: record.at,
@@ -339,7 +383,7 @@ async function carryOut(request, command, handler, args) {
     log.splice(0, log.length - LOG_LENGTH);
     showActing();
   }
-  const { to: goal, element: name } = toEntry({ to, element });
+  const { to: goal, element: name } = toEntry({ command: record.command, to, element });
   const ended = {
     tab: record.tabId,
     result,
@@ -364,6 +408,13 @@ browser.runtime.onMessage.addListener((message, sender) => {
   if (sender.tab && message?.filesArrived) {
     return noteArrival(message.filesArrived);
   }
+  if (sender.tab && message?.begins) {
+    const entry = worked.get(sender.tab.id);
+    if (entry) {
+      entry.hasBegun = true;
+    }
+    return Promise.resolve();
+  }
   if (sender.tab && message?.sendsLogin) {
     // Agents may have been switched off meanwhile, or the command given up.
     const entry = worked.get(sender.tab.id);
@@ -383,6 +434,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
       isOn,
       stopped,
       logProblem,
+      missed,
       vault,
       access: ACCESS,
       log: log.toReversed(),
@@ -422,6 +474,15 @@ function siteOf(url) {
 
 browser.tabs.onRemoved.addListener((tabId) => worked.delete(tabId));
 
+// Without a listener Firefox updates the extension at once, which switches
+// agents off and empties the panel's list. Otherwise the update waits until
+// Firefox starts again.
+browser.runtime.onUpdateAvailable.addListener(() => {
+  if (!isOn && log.length === 0) {
+    browser.runtime.reload();
+  }
+});
+
 // --- What `tabctl page` asks for ---
 
 function requireOn() {
@@ -436,7 +497,7 @@ function requireOn() {
 function entryOf(tabId) {
   if (!worked.has(tabId)) {
     worked.set(tabId, {
-      nextRef: 1,
+      nextRef: firstRef,
       seen: null,
       checked: null,
       shown: 0,
@@ -444,6 +505,9 @@ function entryOf(tabId) {
       login: null,
       acting: false,
       actedAt: 0,
+      hasBegun: false,
+      doneAt: 0,
+      isOwn: false,
       asksLogin: false,
       sentLogin: false,
       isLeaving: false,
@@ -489,17 +553,27 @@ async function stateAfter(tabId, done) {
   return state ? { done, ...state } : { done: `${done}, and the tab was closed` };
 }
 
+// What Firefox says only when no script has run (its ext-tabs-base.js).
+const isReplaced = (error) => /^Invalid documentId/.test(error.message);
+const NOT_LET_IN = /Missing host permission/;
+const REPLACED = "the page had just changed, and nothing was done: read it again";
+
 // Runs one of page.js's functions in the tab's top document, or in the
 // document given and in no other, and returns {result, documentId}; the
 // result is null when the page was unloaded before it had one.
 async function callPage({ tab, entry, origin }, name, args = {}, document = null) {
   if (origin === null) {
-    throw new Error(`the tab shows ${tab.url}, which tabctl cannot enter`);
+    const error = `the tab shows ${tab.url}, which tabctl cannot enter`;
+    throw Object.assign(new Error(error), { isShut: true });
   }
   if (tab.discarded) {
     // page.py waits for checkPage to load it, and asks again.
     throw new Error("Firefox has not loaded this tab yet: `tabctl page wait` does");
   }
+  // After this nobody waits for the answer, so an action no longer starts.
+  const isLong = name === "read" || (name === "act" && args.kind === "upload");
+  const timeout = isLong ? LONG_TIMEOUT_MS : PAGE_TIMEOUT_MS;
+  const until = Date.now() + timeout;
   const run = async () => {
     const [{ documentId }] = await browser.scripting
       .executeScript({
@@ -508,15 +582,18 @@ async function callPage({ tab, entry, origin }, name, args = {}, document = null
         injectImmediately: true,
       })
       .catch((error) => {
+        if (isReplaced(error)) {
+          throw new Error(REPLACED);
+        }
         // The access to all sites was given with the switch.
-        const isClosed = /Missing host permission/.test(error.message);
-        throw isClosed
-          ? new Error(
-              "Firefox shows something there that no extension can read: an " +
-                "error page, as when the site did not answer, a PDF, JSON or " +
-                "a page of Mozilla's own",
-            )
-          : error;
+        if (NOT_LET_IN.test(error.message)) {
+          const shut =
+            "Firefox shows something there that no extension can read: an " +
+            "error page, as when the site did not answer, a PDF, JSON or " +
+            "a page of Mozilla's own";
+          throw Object.assign(new Error(shut), { isShut: true });
+        }
+        throw error;
       });
     requireOn();
     // A page that is unloaded meanwhile makes this fail.
@@ -524,7 +601,7 @@ async function callPage({ tab, entry, origin }, name, args = {}, document = null
       .executeScript({
         target: { tabId: tab.id, documentIds: [documentId] },
         injectImmediately: true,
-        args: [origin, name, { ...args, nextRef: entry.nextRef }],
+        args: [origin, name, { ...args, nextRef: entry.nextRef, until }],
         // The tab may have gone to another site meanwhile.
         func: (expected, call, given) =>
           location.origin === expected && globalThis.tabctlPage
@@ -532,17 +609,22 @@ async function callPage({ tab, entry, origin }, name, args = {}, document = null
             : { error: "the page has just changed: read it again" },
       })
       .then(([done]) => done)
-      .catch(() => null);
+      .catch((error) => {
+        if (isReplaced(error) || NOT_LET_IN.test(error.message)) {
+          throw new Error(REPLACED);
+        }
+        return null;
+      });
     return unlessLeft(tab.id, documentId, call);
   };
-  const done = await withTimeout(run(), name);
+  const done = await withTimeout(run(), name, timeout);
   const result = withoutSecrets(done?.result ?? null, tab.url);
+  if (result?.nextRef) {
+    entry.nextRef = Math.max(entry.nextRef, result.nextRef);
+  }
   if (result?.error) {
     const { error, element, isUnclear } = result;
     throw Object.assign(new Error(error), { element, isUnclear });
-  }
-  if (result?.nextRef) {
-    entry.nextRef = Math.max(entry.nextRef, result.nextRef);
   }
   return { result, documentId: done?.documentId ?? null };
 }
@@ -568,7 +650,7 @@ function unlessLeft(tabId, documentId, call) {
   });
 }
 
-function withTimeout(promise, name) {
+function withTimeout(promise, name, timeout) {
   const isAct = ["act", "fillLogin"].includes(name);
   let timer;
   const late = new Promise((_, reject) => {
@@ -581,7 +663,7 @@ function withTimeout(promise, name) {
     );
     timer = setTimeout(
       () => reject(Object.assign(error, { isUnclear: isAct })),
-      name === "read" ? READ_TIMEOUT_MS : PAGE_TIMEOUT_MS,
+      timeout,
     );
   });
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
@@ -637,7 +719,7 @@ async function checkPage({ tabId, text = null }, record) {
   try {
     ({ result: page } = await callPage(opened, "read"));
   } catch (error) {
-    problem = error.message;
+    problem = error.message === REPLACED ? null : error.message;
   }
   const before = entry.checked;
   entry.checked = page && numberOf(entry, page);
@@ -668,10 +750,19 @@ async function actOnPage({ tabId, ...request }, record) {
   const opened = await enterTab(tabId, record);
   return alone(opened, async () => {
     const { kind, key = "", ref = "" } = request;
+    const { entry } = opened;
+    entry.hasBegun = false;
     const { result } = await callPage(opened, "act", request);
     if (!result && kind === "upload" && !uploads.get(request.upload)?.arrived) {
       throw new Error("the page was left before it got the files: read it again");
     }
+    if (!result && !entry.hasBegun) {
+      const error =
+        "the page was left, perhaps before the action: read the page before " +
+        "trying again";
+      throw Object.assign(new Error(error), { isUnclear: true });
+    }
+    entry.doneAt = Date.now();
     // Only a page that was unloaded gives no result, so the act was done.
     const done = `did: ${kind} ${key || ref}, and the tab left the page`;
     const { opens, element, around, effect, to, ...told } = result ?? {
@@ -679,6 +770,9 @@ async function actOnPage({ tabId, ...request }, record) {
       changed: true,
     };
     Object.assign(record, compact({ element, around, effect, to }));
+    if (to === null) {
+      record.to = null;
+    }
     record.said = told.done;
     if (opens) {
       const made = await openInTab(opens, opened.tab);
@@ -696,7 +790,7 @@ async function openInTab(url, opener = null) {
     ...(opener && { openerTabId: opener.id, windowId: opener.windowId }),
   });
   rememberOpening(tab, url); // background.js
-  entryOf(tab.id).actedAt = Date.now();
+  Object.assign(entryOf(tab.id), { actedAt: Date.now(), isOwn: true });
   return { ...(await stateOf(tab.id)), opened: true, from: tab.url, asked: url };
 }
 
@@ -714,15 +808,33 @@ async function goTo({ tabId = null, url }, record) {
   }
   const opened = await enterTab(tabId, record);
   return alone(opened, async () => {
-    const { result } = await callPage(opened, "readyToLeave").catch(() => ({}));
+    const { entry, tab } = opened;
+    const mayGo = entry.isOwn || tab.discarded;
+    // Such as a PDF that an agent's click has opened: nothing of the user's is
+    // in it as long as they have not been in the tab since.
+    const isUntouched = !tab.active && tab.lastAccessed < entry.doneAt;
+    const isEmpty = ["about:newtab", "about:home"].includes(tab.url);
+    const { result } = await callPage(opened, "readyToLeave").catch((error) => {
+      if (mayGo || (error.isShut && (isUntouched || isEmpty))) {
+        return {};
+      }
+      throw new Error(
+        "it cannot be told whether something in this tab is unsaved: " +
+          `${error.message}. Without --tab the address opens in a new tab`,
+      );
+    });
+    if (result === null && !mayGo) {
+      throw new Error("the page has just changed: try again");
+    }
     if (result?.isUserAtWork) {
-      throw new Error("the user is at work in this page: try again shortly");
+      throw new Error(AT_WORK);
     }
     if (result?.asks) {
       throw new Error(`${result.asks}. Without --tab it opens in a new tab`);
     }
     requireOn();
     await browser.tabs.update(tabId, { url: href });
+    entry.doneAt = Date.now();
     return { ...(await stateOf(tabId)), from: tellTab(opened.tab).url, asked: href };
   });
 }
@@ -792,6 +904,12 @@ function heedHost(message) {
   }
   if (message.logProblem !== undefined) {
     logProblem = message.logProblem;
+    if (message.isMissed) {
+      noteMissed();
+    } else {
+      // The entry of the switch, which was written, has told of them.
+      untold = 0;
+    }
     return;
   }
   if (message.vault) {

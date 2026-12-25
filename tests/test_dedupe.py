@@ -50,6 +50,11 @@ class SamePageKey(unittest.TestCase):
 
 
 class PlanClosures(unittest.TestCase):
+    def test_leaves_tabs_that_wait_for_their_server(self):
+        """Those are all at about:blank, whatever they will show."""
+        tabs = [make_tab(i, "about:blank") for i in (1, 2)]
+        self.assertEqual(plan_closures(make_listing(tabs)), ())
+
     def test_keeps_the_tab_used_last(self):
         listing = make_listing(
             [

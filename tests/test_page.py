@@ -101,6 +101,46 @@ class Commands(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("did not take", err)
 
+    def test_says_what_was_typed_whatever_enter_does(self):
+        """An agent that does not know types the text a second time."""
+        argv = ["page", "type", "e1", "x", "--enter", "--tab", "1"]
+
+        def shorten(_path, _command, args):
+            is_typed = args["kind"] == "type"
+            return (
+                {"done": "ok", "reads": "xx"} if is_typed else {"done": "ok"}
+            )
+
+        _, out, _, _ = run(argv, shorten)
+        self.assertIn('the field now reads: "xx"', out)
+
+        def fail(_path, _command, args):
+            if args["kind"] == "press":
+                raise TabctlError("the page did not answer")
+            return {"done": "ok"}
+
+        code, _, err, _ = run(argv, fail)
+        self.assertEqual(code, 1)
+        self.assertIn("typed; then Enter: the page did not answer", err)
+
+    def test_a_tab_without_a_page_does_not_hold_the_text_yet(self):
+        """Empty tabs and unloaded ones answer without `found`."""
+        empty = {
+            "tabId": 1,
+            "url": "about:blank",
+            "title": "",
+            "access": False,
+        }
+        state = {**empty, "loading": False, "asksLogin": False}
+        for flag in ("--text", "--gone"):
+            with self.subTest(flag=flag):
+                argv = ["page", "wait", flag, "x", "--tab", "1"]
+                code, _, err, _ = run(
+                    [*argv, "--timeout", "0.1"], lambda *_: state
+                )
+                self.assertEqual(code, 1)
+                self.assertIn("not within 0.1 s", err)
+
     def test_says_when_the_extension_is_older(self):
         def old(_path, command, _args):
             raise TabctlError(f"unknown command: {command}")

@@ -8,6 +8,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from tabctl.cli import main
+from tabctl.client import TabctlError
 
 
 class Goto(unittest.TestCase):
@@ -50,6 +51,75 @@ class Listing(unittest.TestCase):
             ):
                 self.assertEqual(main(argv), 0)
             self.assertIn("a [2K [1Ab  http://x/\n", out.getvalue())
+
+
+class Close(unittest.TestCase):
+    def test_says_which_tabs_firefox_kept(self):
+        """Firefox closes the others, and asks about the one that has
+        something unsaved."""
+        window = {"id": 1, "focused": True, "incognito": False}
+        tabs = [
+            {
+                "id": i,
+                "windowId": 1,
+                "index": i,
+                "groupId": -1,
+                "url": "http://x/",
+                "title": f"tab {i}",
+                "active": False,
+                "pinned": False,
+                "lastAccessed": i,
+            }
+            for i in (1, 2, 3)
+        ]
+
+        for argv, error in (
+            (["dedupe"], None),
+            (["dedupe"], "Firefox did not answer within 4 s"),
+            (["close", "1", "2"], None),
+        ):
+            shown = list(tabs)
+
+            def answer(_path, command, _args, shown=shown, error=error):
+                if command == "list":
+                    return {"windows": [window], "groups": [], "tabs": shown}
+                del shown[0]
+                if error:
+                    raise TabctlError(error)
+                return None
+
+            with (
+                self.subTest(argv=argv, error=error),
+                mock.patch("tabctl.cli.send_request", answer),
+                redirect_stdout(io.StringIO()) as out,
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                self.assertEqual(main(argv), 1)
+                self.assertIn("still open: 2", err.getvalue())
+                self.assertIn(error or "", err.getvalue())
+                self.assertNotIn("tab 2", out.getvalue())
+                if argv == ["dedupe"]:
+                    self.assertIn("tab 1", out.getvalue())
+
+    def test_a_slow_answer_and_the_last_tab_are_no_failure(self):
+        """What was to be closed is closed."""
+        nothing = {"windows": [], "groups": [], "tabs": []}
+
+        def slow(_path, command, _args):
+            if command == "list":
+                return nothing
+            raise TabctlError("Firefox did not answer within 4 s")
+
+        def quits(_path, command, _args):
+            if command == "list":
+                raise TabctlError("no Firefox is running")
+
+        for answer in (slow, quits):
+            with (
+                self.subTest(answer.__name__),
+                mock.patch("tabctl.cli.send_request", answer),
+            ):
+                self.assertEqual(main(["close", "1"]), 0)
 
 
 class WindowPerOrigin(unittest.TestCase):

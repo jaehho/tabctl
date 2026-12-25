@@ -8,13 +8,13 @@ A Firefox extension keeps a connection open to a small native host, and the `tab
 
 ## Install
 
-Needs Firefox 140 or later and Python 3.11 or later, with nothing beyond the standard library. For agents to log in, it also needs [`rbw`](https://github.com/doy/rbw), a command-line client for Bitwarden, set up with your account, and before Firefox 153 it refuses a login form that goes to another host of the same site.
+Needs Firefox 153 or later and Python 3.11 or later, with nothing beyond the standard library. For agents to log in, it also needs [`rbw`](https://github.com/doy/rbw), a command-line client for Bitwarden, set up with your account.
 
 ```sh
 make install   # tabctl and tabctl-native-host in ~/.local/bin, and Firefox's native host manifest
 ```
 
-Then, once, install the extension: download `tabctl-X.Y.Z.xpi` from the [latest release](https://github.com/jaehho/tabctl/releases/latest), open about:addons in Firefox, choose Install Add-on From File… in the gear menu and pick it. Mozilla signs it, so any Firefox takes it, and Firefox updates it by itself from then on: it checks `updates.json` in this repository once a day (about:addons, gear menu, Check for Updates does it now). `make install` writes `~/.mozilla/native-messaging-hosts/dev.jaeho.tabctl.json`, which tells Firefox where `tabctl-native-host` is; Firefox reads it from there even when its profiles live under `~/.config/mozilla`.
+Then, once, install the extension: download `tabctl-X.Y.Z.xpi` from the [latest release](https://github.com/jaehho/tabctl/releases/latest), open about:addons in Firefox, choose Install Add-on From File… in the gear menu and pick it. Mozilla signs it, so any Firefox takes it, and Firefox updates it by itself from then on: it checks `updates.json` in this repository once a day (about:addons, gear menu, Check for Updates does it now). It installs an update while agents are off and the button's panel is empty, and otherwise when it next starts. `make install` writes `~/.mozilla/native-messaging-hosts/dev.jaeho.tabctl.json`, which tells Firefox where `tabctl-native-host` is; Firefox reads it from there even when its profiles live under `~/.config/mozilla`.
 
 `tabctl` runs this checkout as it is, so a `git pull` or a merge takes effect at the next call. `TABCTL_SRC` points it at another tree.
 
@@ -59,7 +59,7 @@ When URL has a `#fragment`, the tab `open` finds goes there too: it loads its ow
 
 `close --older-than AGE` closes every tab you have not used for AGE (`30m`, `12h`, `7d`, `2w`): Firefox counts a tab as used until you leave it, and a tab you never looked at from when it opened. The tab on show in each window is in use, and pinned tabs are never closed; tabs in groups are not spared, so pin what you want kept. With `--dry-run` it lists each tab with how long it has gone unused.
 
-`dedupe` closes every tab that shows the same page as another (the same address less its `#fragment`, `localhost` taken as `127.0.0.1`, private and normal windows apart). Of each set it keeps a pinned tab, else the active one, else one in a group, else the one used last, and it never closes a pinned tab. Closed tabs come back from History, Recently Closed Tabs.
+`dedupe` closes every tab that shows the same page as another (the same address less its `#fragment`, `localhost` taken as `127.0.0.1`, private and normal windows apart). Of each set it keeps a pinned tab, else the active one, else one in a group, else the one used last, and it never closes a pinned tab, or an empty one, which may still be loading. Closed tabs come back from History, Recently Closed Tabs.
 
 ### Rules
 
@@ -180,7 +180,7 @@ Then, from a clean `main` that matches GitHub:
 make release VERSION=0.3.1
 ```
 
-It runs the tests and lint, writes the version into `extension/manifest.json`, `pyproject.toml` and the package, has AMO sign the extension (it waits up to 15 minutes; Mozilla says signing can take up to 24 hours), adds the signed XPI to `updates.json` with its SHA-256, commits and tags `v0.3.1`, publishes the GitHub release, and pushes `main` last, so `updates.json` never names an XPI that is not up yet. If signing fails the version files go back as they were. If AMO took the upload but signing outlasted the wait, download the signed XPI from AMO's developer hub once it is ready and run `scripts/release 0.3.1 --signed-xpi PATH`.
+It runs the tests and lint, writes the version into `extension/manifest.json`, `pyproject.toml` and the package, has AMO sign the extension (it waits up to 15 minutes; Mozilla says signing can take up to 24 hours), commits and tags `v0.3.1`, publishes the GitHub release, and only then adds the signed XPI to `updates.json` with its SHA-256 and pushes `main`, so `updates.json` never names an XPI that is not up yet. If it breaks off after the tag, `scripts/release 0.3.1 --finish` does the rest. If signing fails the version files go back as they were. If AMO took the upload but signing outlasted the wait, download the signed XPI from AMO's developer hub once it is ready and run `scripts/release 0.3.1 --signed-xpi PATH`.
 
 `make xpi` builds the extension unsigned, as `dist/tabctl.xpi`, for trying a change in a Firefox that takes unsigned add-ons (Developer Edition, Nightly or ESR, with `xpinstall.signatures.required` set to false).
 

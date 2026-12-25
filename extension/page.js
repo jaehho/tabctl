@@ -477,6 +477,10 @@ globalThis.tabctlPage ??= (() => {
   }
 
   function describe(element) {
+    if (element === element.ownerDocument.body && !element.isContentEditable) {
+      // Its content is the page's text, which stays out of the record.
+      return "the page";
+    }
     const role = roleOf(element);
     const isRow = ["row", "listitem", "article"].includes(role);
     const name =
@@ -935,7 +939,11 @@ globalThis.tabctlPage ??= (() => {
         attributes: true,
       });
     }
-    await action();
+    if (isLate()) {
+      throw new Error("the page was busy for too long");
+    }
+    browser.runtime.sendMessage({ begins: true });
+    action();
     await pause(NOTICE_MS);
     observer.disconnect();
     return changed || document.URL !== url || look() !== before;
@@ -1012,6 +1020,9 @@ globalThis.tabctlPage ??= (() => {
     return centred.covered ? pressPointAt(element, "center", true) : centred;
   }
 
+  // What takes a click for itself, inside a label too.
+  const OWN_CLICK = "a[href], button, input, select, textarea";
+
   function pressPointAt(element, block, byLabel) {
     let target = element;
     const label = element.labels?.[0];
@@ -1042,7 +1053,10 @@ globalThis.tabctlPage ??= (() => {
           `${describe(hit.closest("button, a[href], [role]") ?? hit)}: close or move that first`,
       };
     }
-    return { target: isIt ? hit : target, x, y };
+    // Such as a link to the terms: a click on the label itself ticks the box.
+    const inner = target === label && isIt && hit.closest(OWN_CLICK);
+    const isOther = inner && inner !== element && contains(label, inner);
+    return { target: isIt && !isOther ? hit : target, x, y };
   }
 
   function press({ target, x, y }) {
@@ -1093,10 +1107,35 @@ globalThis.tabctlPage ??= (() => {
   function keepInTab(form, submitter) {
     const target =
       submitter?.getAttribute("formtarget") ?? form.getAttribute("target");
-    if (!staysInTab(form, target)) {
-      form.setAttribute("target", "_self");
-      submitter?.setAttribute("formtarget", "_self");
+    if (staysInTab(form, target)) {
+      return;
     }
+    const were = [
+      [form, "target"],
+      [submitter, "formtarget"],
+    ].map(([element, name]) => [element, name, element?.getAttribute(name)]);
+    for (const [element, name] of were) {
+      element?.setAttribute(name, "_self");
+    }
+    // The user's own click goes where the page meant it to. The page may send
+    // the form some time after the agent's.
+    const view = form.ownerDocument.defaultView;
+    const putBack = (event) => {
+      if (!event.isTrusted) {
+        return;
+      }
+      view.removeEventListener("pointerdown", putBack, true);
+      view.removeEventListener("keydown", putBack, true);
+      for (const [element, name, value] of were) {
+        if (value === null) {
+          element.removeAttribute(name);
+        } else {
+          element?.setAttribute(name, value);
+        }
+      }
+    };
+    view.addEventListener("pointerdown", putBack, true);
+    view.addEventListener("keydown", putBack, true);
   }
 
   async function click(element) {
@@ -1194,10 +1233,15 @@ globalThis.tabctlPage ??= (() => {
     if (!navigator.userActivation?.hasBeenActive) {
       return null;
     }
-    const event = document.createEvent("BeforeUnloadEvent");
-    event.initEvent("beforeunload", false, true);
-    window.dispatchEvent(event);
-    return event.defaultPrevented || event.returnValue !== ""
+    // Firefox asks each frame, such as one with an editor in it.
+    const frames = placesIn(document).filter((place) => place.document);
+    const wouldAsk = [window, ...frames].some((view) => {
+      const event = view.document.createEvent("BeforeUnloadEvent");
+      event.initEvent("beforeunload", false, true);
+      view.dispatchEvent(event);
+      return event.defaultPrevented || event.returnValue !== "";
+    });
+    return wouldAsk
       ? "the user has worked in this page, and it would ask them before it is " +
           "left, since it may hold something unsaved"
       : null;
@@ -1260,7 +1304,8 @@ globalThis.tabctlPage ??= (() => {
     );
   }
 
-  async function setRichText(element, text, append) {
+  // The place in a rich editor where text then goes.
+  async function selectText(element, append) {
     element.focus({ preventScroll: true });
     const selection = element.ownerDocument.getSelection();
     const range = element.ownerDocument.createRange();
@@ -1272,6 +1317,10 @@ globalThis.tabctlPage ??= (() => {
     selection.addRange(range);
     // Editors learn of the selection from an event that comes later.
     await pause(50);
+    return range;
+  }
+
+  function writeRichText(element, range, text) {
     const typing = {
       bubbles: true,
       cancelable: true,
@@ -1319,13 +1368,10 @@ globalThis.tabctlPage ??= (() => {
     const done = `typed into ${describe(element)}`;
     const rich = element.isContentEditable;
     const wanted = append && !rich ? element.value + text : text;
-    const act = () => {
-      if (rich) {
-        return setRichText(element, text, append);
-      }
-      setText(element, wanted);
-    };
-    await watching(element, act);
+    const range = rich && (await selectText(element, append));
+    await watching(element, () =>
+      rich ? writeRichText(element, range, text) : setText(element, wanted),
+    );
     const form = FORMS[element.type];
     if (!rich && form && element.value === "" && wanted !== "") {
       return { error: `${describe(element)} takes ${form}` };
@@ -1372,9 +1418,15 @@ globalThis.tabctlPage ??= (() => {
       element.dispatchEvent(new Event("input", { bubbles: true }));
       element.dispatchEvent(new Event("change", { bubbles: true }));
     });
+    // A page may put another choice back, some once they have acted on it.
+    const [now] = element.selectedOptions;
+    const isKept = element.multiple || now === choice || now?.label === choice.label;
+    const shown = `"${cut(plain(squash(now?.label)), SAID_LIMIT)}"`;
     return {
       effect: "choose",
-      done: `chose ${label} in ${describe(element)}`,
+      done:
+        `chose ${label} in ${describe(element)}` +
+        (isKept ? "" : `, which now shows ${shown}`),
       changed: true,
     };
   }
@@ -1529,10 +1581,16 @@ globalThis.tabctlPage ??= (() => {
     }
     const done = `pressed ${key} in ${describe(element)}`;
     const outcome = keyOutcome(element, key);
-    const changed = await watching(element, () => pressOn(element, key));
-    return { ...outcome, done, changed };
+    let isPages = false;
+    const changed = await watching(element, () => {
+      isPages = !pressOn(element, key);
+    });
+    // Where the page has a use of its own for Enter, tabctl sent no form.
+    const its = isPages && outcome.effect === "submit" && { effect: "press", to: null };
+    return { ...outcome, ...its, done, changed };
   }
 
+  // Whether the page left the key to Firefox.
   function pressOn(element, key) {
     const init = {
       key,
@@ -1552,6 +1610,7 @@ globalThis.tabctlPage ??= (() => {
       submitFrom(element);
     }
     element.dispatchEvent(new KeyboardEvent("keyup", init));
+    return goesOn;
   }
 
   // What Firefox does for a real Enter in a field.
@@ -1847,7 +1906,7 @@ globalThis.tabctlPage ??= (() => {
     if (isSent || isLeaving) {
       return { byItself: true, changed: true };
     }
-    if (isOver) {
+    if (isOver || isLate()) {
       empty();
       return { error: "the login was stopped, so it was emptied and not sent" };
     }
@@ -1898,9 +1957,12 @@ globalThis.tabctlPage ??= (() => {
   // What an action is about to do: the element it is for, whether what is typed
   // there may be written down, and what comes of it.
   function look({ ref, kind, key }) {
+    const isUserAtWork = navigator.userActivation?.isActive === true;
     const element = ref ? resolve(ref) : focused();
     if (!element) {
-      return { error: `no element ${ref} on the page now: read the page again` };
+      return ref
+        ? { error: `no element ${ref} on the page now: read the page again` }
+        : { isUserAtWork };
     }
     const outcome = {
       click: () => clickOutcome(element, reachedFrom(element)),
@@ -1912,6 +1974,7 @@ globalThis.tabctlPage ??= (() => {
     return {
       element: describe(element),
       isPrivate: isPrivate(element),
+      isUserAtWork,
       ...outcome,
     };
   }
@@ -1929,7 +1992,16 @@ globalThis.tabctlPage ??= (() => {
   // what follows an action is that action's, and none while the user is at
   // work there, whose focus it would take.
   let acting = false;
+  // When agents.js stops waiting for the call that is under way. A page that
+  // was busy may only then get to act, when the agent has been told that it did
+  // not answer and may have done it again.
+  let until = 0;
+  const isLate = () => Date.now() > until;
+
   const whenFree = (task) => async (given) => {
+    if (Date.now() > given.until) {
+      return { error: "the page was busy for too long" };
+    }
     if (acting) {
       return {
         error:
@@ -1941,6 +2013,7 @@ globalThis.tabctlPage ??= (() => {
       return { error: "the user is at work in this page: try again shortly" };
     }
     acting = true;
+    ({ until } = given);
     try {
       return await task(given);
     } finally {

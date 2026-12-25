@@ -410,6 +410,7 @@ def act(ask: Ask, request: dict, command: str = "page-act") -> dict:
     """Have an action done, once the user is not at work in the
     page, which Firefox counts for 5 s from their last click or key."""
     end = time.monotonic() + USER_WAIT_S
+    retry = {**request, "isRetry": True}
     while True:
         try:
             return ask(command, request)
@@ -417,6 +418,7 @@ def act(ask: Ask, request: dict, command: str = "page-act") -> dict:
             at_work = "the user is at work" in str(error)
             if not at_work or time.monotonic() >= end:
                 raise
+        request = retry
         time.sleep(POLL_S)
 
 
@@ -432,11 +434,14 @@ def type_text(args: argparse.Namespace, ask: Ask) -> int:
     typed = {"ref": args.ref, "text": args.text, "append": args.append}
     if not args.enter:
         return act_on_page(args, ask, **typed)
-    act(ask, {"tabId": args.tab, "kind": "type", **typed})
-    result = act(
-        ask,
-        {"tabId": args.tab, "kind": "press", "key": "Enter", "ref": args.ref},
-    )
+    first = act(ask, {"tabId": args.tab, "kind": "type", **typed})
+    enter = {"kind": "press", "key": "Enter", "ref": args.ref}
+    try:
+        result = act(ask, {"tabId": args.tab, **enter})
+    except TabctlError as error:
+        raise TabctlError(f"typed; then Enter: {error}") from None
+    # What the field took may differ from what was typed.
+    result["reads"] = first.get("reads")
     return report(args, result, describe_act(result))
 
 
@@ -565,12 +570,13 @@ def wait_for_page(args: argparse.Namespace, ask: Ask) -> int:
     def done(now: dict) -> bool:
         if args.url is not None:
             return fnmatchcase(now["url"], args.url)
+        # A tab that is empty or not loaded has no page to look in yet.
+        if args.text is not None:
+            return now.get("found", False)
+        if args.gone is not None:
+            return now.get("isRead", False) and not now["found"]
         if not now["access"]:
             return not now["loading"]
-        if args.text is not None:
-            return now["found"]
-        if args.gone is not None:
-            return now["isRead"] and not now["found"]
         # It has changed since it was read, and has stopped changing.
         return not now["loading"] and now["changed"] and now["still"]
 
@@ -608,6 +614,9 @@ def describe_entry(entry: dict) -> str:
         f"to {entry['to']}" if "to" in entry else None,
         f"-> {entry['result']}" if "result" in entry else None,
         entry.get("said"),
+        f"({entry['missed']} entries before this one are missing)"
+        if "missed" in entry
+        else None,
     ]
     return clean_text("  ".join(str(p) for p in parts if p is not None))
 

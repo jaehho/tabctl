@@ -4,7 +4,8 @@ Two tabs show the same page when their addresses match less any
 #fragment, with localhost and 127.0.0.1 taken as one host, in windows
 of the same kind (private or not). Of each set one tab stays: a pinned
 one, else the active one, else one in a group, else the one used last.
-Pinned tabs are never closed.
+Pinned tabs are never closed, and neither are empty ones, since a tab
+that waits for its server is still empty.
 """
 
 from dataclasses import dataclass
@@ -47,6 +48,8 @@ def plan_closures(listing: Listing) -> tuple[Closure, ...]:
     private = {w.id: w.incognito for w in listing.windows}
     by_page: dict[tuple[bool, str], list[Tab]] = {}
     for tab in sorted(listing.tabs, key=lambda t: (t.window_id, t.index)):
+        if tab.url == "about:blank":
+            continue
         key = (private.get(tab.window_id, False), same_page_key(tab.url))
         by_page.setdefault(key, []).append(tab)
     closures = []
