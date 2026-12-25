@@ -1197,10 +1197,15 @@ globalThis.tabctlPage ??= (() => {
     if (!navigator.userActivation?.hasBeenActive) {
       return null;
     }
-    const event = document.createEvent("BeforeUnloadEvent");
-    event.initEvent("beforeunload", false, true);
-    window.dispatchEvent(event);
-    return event.defaultPrevented || event.returnValue !== ""
+    // Firefox asks each frame, such as one with an editor in it.
+    const frames = placesIn(document).filter((place) => place.document);
+    const wouldAsk = [window, ...frames].some((view) => {
+      const event = view.document.createEvent("BeforeUnloadEvent");
+      event.initEvent("beforeunload", false, true);
+      view.dispatchEvent(event);
+      return event.defaultPrevented || event.returnValue !== "";
+    });
+    return wouldAsk
       ? "the user has worked in this page, and it would ask them before it is " +
           "left, since it may hold something unsaved"
       : null;
@@ -1933,6 +1938,11 @@ globalThis.tabctlPage ??= (() => {
   // work there, whose focus it would take.
   let acting = false;
   const whenFree = (task) => async (given) => {
+    // A page that was busy gets here late, when the agent has been told that
+    // it did not answer and may have done it again.
+    if (Date.now() > given.until) {
+      return { error: "the page was busy for too long" };
+    }
     if (acting) {
       return {
         error:

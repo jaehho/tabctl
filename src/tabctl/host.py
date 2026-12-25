@@ -30,6 +30,7 @@ from pathlib import Path
 
 from tabctl import __version__
 from tabctl.channel import Channel
+from tabctl.client import warn_of_effect
 from tabctl.model import parse_listing
 from tabctl.pagelog import LogError, describe_caller, find_log, write_entry
 from tabctl.rules import plan_tab_steps, read_rules, step_request
@@ -186,6 +187,7 @@ async def answer_request(
     except TimeoutError:
         result = "unclear"
         error = f"Firefox did not answer within {timeout:g} s"
+        error += warn_of_effect(command)
         reply = {"ok": False, "error": error}
     except OSError as error:
         reply = {"ok": False, "error": f"cannot reach Firefox: {error}"}

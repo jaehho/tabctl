@@ -48,6 +48,7 @@ let switchedAt = 0;
 //     asks for the password or a code on a page of its own,
 //   acting: whether an action is running,
 //   actedAt: when an agent last did something there,
+//   isOwn: whether tabctl opened it,
 //   asksLogin: whether a page was then not loaded since it wants a login,
 //   sentLogin: whether page.js got as far as sending the login,
 //   isLeaving: whether the tab has asked for another page since the fill }
@@ -403,6 +404,15 @@ function siteOf(url) {
 
 browser.tabs.onRemoved.addListener((tabId) => worked.delete(tabId));
 
+// Without a listener Firefox updates the extension at once, which switches
+// agents off and empties the panel's list. Otherwise the update waits until
+// Firefox starts again.
+browser.runtime.onUpdateAvailable.addListener(() => {
+  if (!isOn && log.length === 0) {
+    browser.runtime.reload();
+  }
+});
+
 // --- What `tabctl page` asks for ---
 
 function requireOn() {
@@ -425,6 +435,7 @@ function entryOf(tabId) {
       login: null,
       acting: false,
       actedAt: 0,
+      isOwn: false,
       asksLogin: false,
       sentLogin: false,
       isLeaving: false,
@@ -473,6 +484,11 @@ async function stateAfter(tabId, done) {
 // Runs one of page.js's functions in the tab's top document, or in the
 // document given and in no other, and returns {result, documentId}; the
 // result is null when the page was unloaded before it had one.
+// What Firefox says only when no script has run (its ext-tabs-base.js).
+const isReplaced = (error) => /^Invalid documentId/.test(error.message);
+const NOT_LET_IN = /Missing host permission/;
+const REPLACED = "the page had just changed, and nothing was done: read it again";
+
 async function callPage({ tab, entry, origin }, name, args = {}, document = null) {
   if (origin === null) {
     throw new Error(`the tab shows ${tab.url}, which tabctl cannot enter`);
@@ -483,6 +499,8 @@ async function callPage({ tab, entry, origin }, name, args = {}, document = null
   }
   // Starts with a character that no password goes on with.
   const cutMark = `\uE000${crypto.randomUUID()}`;
+  // After this nobody waits for the answer, so an action no longer starts.
+  const until = Date.now() + PAGE_TIMEOUT_MS;
   const run = async () => {
     const [{ documentId }] = await browser.scripting
       .executeScript({
@@ -491,15 +509,18 @@ async function callPage({ tab, entry, origin }, name, args = {}, document = null
         injectImmediately: true,
       })
       .catch((error) => {
+        if (isReplaced(error)) {
+          throw new Error(REPLACED);
+        }
         // The access to all sites was given with the switch.
-        const isClosed = /Missing host permission/.test(error.message);
-        throw isClosed
-          ? new Error(
-              "Firefox shows something there that no extension can read: an " +
-                "error page, as when the site did not answer, a PDF, JSON or " +
-                "a page of Mozilla's own",
-            )
-          : error;
+        if (NOT_LET_IN.test(error.message)) {
+          throw new Error(
+            "Firefox shows something there that no extension can read: an " +
+              "error page, as when the site did not answer, a PDF, JSON or " +
+              "a page of Mozilla's own",
+          );
+        }
+        throw error;
       });
     requireOn();
     // A page that is unloaded meanwhile makes this fail.
@@ -507,7 +528,7 @@ async function callPage({ tab, entry, origin }, name, args = {}, document = null
       .executeScript({
         target: { tabId: tab.id, documentIds: [documentId] },
         injectImmediately: true,
-        args: [origin, name, { ...args, nextRef: entry.nextRef, cutMark }],
+        args: [origin, name, { ...args, nextRef: entry.nextRef, cutMark, until }],
         // The tab may have gone to another site meanwhile.
         func: (expected, call, given) =>
           location.origin === expected && globalThis.tabctlPage
@@ -515,7 +536,12 @@ async function callPage({ tab, entry, origin }, name, args = {}, document = null
             : { error: "the page has just changed: read it again" },
       })
       .then(([done]) => done)
-      .catch(() => null);
+      .catch((error) => {
+        if (isReplaced(error) || NOT_LET_IN.test(error.message)) {
+          throw new Error(REPLACED);
+        }
+        return null;
+      });
     return unlessLeft(tab.id, documentId, call);
   };
   const done = await withTimeout(run(), name);
@@ -679,7 +705,7 @@ async function openInTab(url, opener = null) {
     ...(opener && { openerTabId: opener.id, windowId: opener.windowId }),
   });
   rememberOpening(tab, url); // background.js
-  entryOf(tab.id).actedAt = Date.now();
+  Object.assign(entryOf(tab.id), { actedAt: Date.now(), isOwn: true });
   return { ...(await stateOf(tab.id)), opened: true, from: tab.url, asked: url };
 }
 
@@ -697,7 +723,19 @@ async function goTo({ tabId = null, url }, record) {
   }
   const opened = await enterTab(tabId, record);
   return alone(opened, async () => {
-    const { result } = await callPage(opened, "readyToLeave").catch(() => ({}));
+    const mayGo = opened.entry.isOwn || opened.tab.discarded;
+    const { result } = await callPage(opened, "readyToLeave").catch((error) => {
+      if (mayGo) {
+        return {};
+      }
+      throw new Error(
+        "it cannot be told whether something in this tab is unsaved: " +
+          `${error.message}. Without --tab the address opens in a new tab`,
+      );
+    });
+    if (result === null && !mayGo) {
+      throw new Error("the page has just changed: try again");
+    }
     if (result?.isUserAtWork) {
       throw new Error("the user is at work in this page: try again shortly");
     }

@@ -11,6 +11,8 @@ from pathlib import Path
 REQUEST_TIMEOUT_S = 6.0
 # Above the host's PAGE_TIMEOUT_S.
 PAGE_REQUEST_TIMEOUT_S = 16.0
+# What must not be done a second time by mistake.
+ACTING = ("page-act", "page-login", "page-go")
 SESSION_VARIABLE = "CLAUDE_CODE_SESSION_ID"
 INSTANCE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -53,6 +55,15 @@ def tell_caller(environ: Mapping[str, str]) -> dict:
     return {"session": environ.get(SESSION_VARIABLE, ""), "folder": folder}
 
 
+def warn_of_effect(command: str) -> str:
+    """What to add when the answer to command is missing."""
+    if command not in ACTING:
+        return ""
+    return (
+        ". The action may have been done: read the page before trying again"
+    )
+
+
 def send_request(
     path: Path,
     command: str,
@@ -78,11 +89,14 @@ def send_request(
             "running, with the tabctl extension installed?"
         ) from None
     except (BrokenPipeError, ConnectionResetError):
-        raise TabctlError("the host closed the connection") from None
+        error = "the host closed the connection"
+        raise TabctlError(error + warn_of_effect(command)) from None
     except TimeoutError:
-        raise TabctlError(f"no answer within {timeout:g} s") from None
+        error = f"no answer within {timeout:g} s"
+        raise TabctlError(error + warn_of_effect(command)) from None
     if not reply_line:
-        raise TabctlError("the host closed the connection without answering")
+        error = "the host closed the connection without answering"
+        raise TabctlError(error + warn_of_effect(command))
     reply = json.loads(reply_line)
     if not reply.get("ok"):
         raise TabctlError(reply.get("error", "Firefox gave no reason"))
