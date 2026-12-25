@@ -477,7 +477,11 @@ globalThis.tabctlPage ??= (() => {
     const isRow = ["row", "listitem", "article"].includes(role);
     const name =
       nameOf(element) || (role && !isRow ? "" : contentName(element));
-    const kind = role || element.localName;
+    // Said outside the quotes, where a page's own words do not belong.
+    const tag = /^[a-z0-9]{1,20}$/.test(element.localName)
+      ? element.localName
+      : "element";
+    const kind = role || tag;
     // Shorter than in the page's text, since this is said outside it.
     return name
       ? `${kind} "${cut(plain(name), SAID_LIMIT)}"`
@@ -580,7 +584,18 @@ globalThis.tabctlPage ??= (() => {
     let text = "";
 
     function flush(depth) {
-      const line = squash(text).replace(/^[\s|]+|[\s|]+$/g, "");
+      const all = squash(text);
+      const isEdge = (at) => all[at] === " " || all[at] === "|";
+      let from = 0;
+      let to = all.length;
+      // A pattern takes seconds for a long row of bars.
+      while (from < to && isEdge(from)) {
+        from++;
+      }
+      while (to > from && isEdge(to - 1)) {
+        to--;
+      }
+      const line = all.slice(from, to);
       text = "";
       if (line && !controls) {
         lines.push({ depth, role: "text", name: line });

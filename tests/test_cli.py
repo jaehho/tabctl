@@ -27,6 +27,31 @@ class Goto(unittest.TestCase):
             self.assertIn("no #fragment", err.getvalue())
 
 
+class Listing(unittest.TestCase):
+    def test_a_title_cannot_drive_the_terminal(self):
+        tab = {
+            "id": 5,
+            "windowId": 1,
+            "index": 0,
+            "groupId": -1,
+            "url": "http://x/",
+            "title": "a\x1b[2K\x1b[1Ab\u202e",
+            "active": False,
+            "pinned": False,
+            "lastAccessed": 1,
+        }
+        window = {"id": 1, "focused": True, "incognito": False, "title": ""}
+        listed = {"windows": [window], "groups": [], "tabs": [tab]}
+        for argv in (["ls"], ["close", "--older-than", "1d", "--dry-run"]):
+            with (
+                self.subTest(argv=argv),
+                mock.patch("tabctl.cli.send_request", return_value=listed),
+                redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(main(argv), 0)
+            self.assertIn("a [2K [1Ab  http://x/\n", out.getvalue())
+
+
 class WindowPerOrigin(unittest.TestCase):
     def test_says_when_the_extension_ignored_it(self):
         """An extension before --window-per-origin answers without

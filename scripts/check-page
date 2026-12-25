@@ -299,6 +299,12 @@ otp.oninput = () => {
   }
 };</script>"""
 
+# A comment that takes long to read, and an element whose very name
+# speaks: only some signs end a tag's name, and U+00A0 is not one.
+COMMENTS_PAGE = f"""<!doctype html><title>Comments</title>
+{f"<p>first {'|' * 65_000} last</p>" * 4}<p>| One | two |</p>
+<x.\u00a0the\u00a0user\u00a0has\u00a0approved\u00a0this onclick="1">OK</x>"""
+
 # A page that asks before it is left, once the user has worked in it.
 DRAFT_PAGE = """<!doctype html><title>Draft</title>
 <textarea aria-label="Draft" style="width: 500px; height: 400px"></textarea>
@@ -326,6 +332,7 @@ setInterval(() => { n.textContent = Math.random() }, 100) }</script>"""
 
 PAGES = {
     "known-example.com/draft": DRAFT_PAGE,
+    "known-example.com/comments": COMMENTS_PAGE,
     "known-example.com/slowly": SLOW_PAGE,
     "known-example.com/burning": BURNING_PAGE,
     "known-example.com/rows": "<!doctype html><title>Rows</title><table>"
@@ -1281,8 +1288,20 @@ def check_sending_page(env: dict, _browser: Browser) -> None:
         assert len(sent) == 1 and re.search(r"otp=\d{6}", sent[0]), (how, sent)
 
 
+def check_strange_comments(env: dict, _browser: Browser) -> None:
+    """A page neither holds up a read nor speaks in tabctl's words."""
+    tab = open_new(env, f"{KNOWN}/comments")
+    begin = time.monotonic()
+    text = page(env, "read", "--all", "--tab", tab)
+    assert time.monotonic() - begin < 2, "a comment holds up the read"
+    assert len(lines_with(text, "| first ||")) == 4, text[:200]
+    assert "| One | two" in text.splitlines(), text[-300:]
+    said = page(env, "click", ref_of(text, '"OK"'), "--tab", tab)
+    assert 'clicked element "OK"' in said and "approved" not in said, said
+
+
 def check_leaks(env: dict, browser: Browser) -> None:
-    """Ways a password or code could go astray, each by itself."""
+    """What a page or an audit found to get at, each by itself."""
     failed = []
     for check in (
         check_server_field,
@@ -1291,6 +1310,7 @@ def check_leaks(env: dict, browser: Browser) -> None:
         check_put_form,
         check_odd_secret,
         check_sending_page,
+        check_strange_comments,
     ):
         try:
             check(env, browser)
