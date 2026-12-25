@@ -612,6 +612,9 @@ def describe_entry(entry: dict) -> str:
         f"to {entry['to']}" if "to" in entry else None,
         f"-> {entry['result']}" if "result" in entry else None,
         entry.get("said"),
+        f"({entry['missed']} entries before this one are missing)"
+        if "missed" in entry
+        else None,
     ]
     return clean_text("  ".join(str(p) for p in parts if p is not None))
 

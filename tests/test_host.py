@@ -137,6 +137,21 @@ class Host(unittest.TestCase):
             host.say({"id": request["id"], "ok": True, "result": 1, "log": {}})
             self.assertEqual(asked.result(), 1)
 
+    def test_what_firefox_would_hang_up_on_is_refused(self):
+        host = self.start_host()
+        host.hear()
+        with ThreadPoolExecutor() as pool:
+            request, asked = self.start_page_command(host, "page-act", pool)
+            for args in ({"x": float("nan")}, {"text": '"' * 400_000}):
+                with self.assertRaisesRegex(TabctlError, "bad request"):
+                    send_request(self.sock, "page-act", args)
+            # The next one is still in order.
+            host.say({"id": request["id"], "ok": True, "result": 1})
+            self.assertEqual(asked.result(), 1)
+            request, asked = self.start_page_command(host, "page-act", pool)
+            host.say({"id": request["id"], "ok": True, "result": 2})
+            self.assertEqual(asked.result(), 2)
+
     def test_says_when_an_entry_cannot_be_written(self):
         self.log.unlink()
         host = self.start_host()
@@ -148,7 +163,9 @@ class Host(unittest.TestCase):
             self.assertIn("not set up", host.hear()["error"])
             ended = {"result": "done"}
             host.say({"id": number, "ok": True, "result": 5, "log": ended})
-            self.assertIn("not set up", host.hear()["logProblem"])
+            problem = host.hear()
+            self.assertIn("not set up", problem["logProblem"])
+            self.assertTrue(problem["isMissed"])
             self.assertEqual(asked.result(), 5)
 
     def test_heeds_only_what_the_extension_has_signed(self):

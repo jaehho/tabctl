@@ -345,7 +345,12 @@ TERMS_PAGE = """<!doctype html><title>Terms</title><style>
 input { opacity: 0; position: absolute }</style><label>
 <input type="checkbox" onchange="log.textContent = 'ticked ' + this.checked">
 I agree to <a href="/second">all of the very long terms of use</a></label>
-<p id="log"></p>"""
+<p id="log"></p>
+<select aria-label="Action" onchange="this.selectedIndex = 0"><option>Pick one
+<option>Archive</select>
+<form target="elsewhere" onsubmit="event.preventDefault()">
+<input aria-label="Search"><button>Find</button></form>
+<button onclick="log.textContent = document.forms[0].target">Where</button>"""
 
 # Editors whose page is busy, or left, as soon as something is selected.
 EDITOR_PAGE = """<!doctype html><title>Letter</title>
@@ -824,13 +829,19 @@ def check_switch(env: dict, browser: Browser) -> None:
     print("ok: off, nothing is read or done, and no command turns it on")
     switch_on(browser, prompt=True)
     assert str(tab) in page(env, "ls")
-    page(env, "read", "--tab", tab)
+    first = page(env, "read", "--tab", tab, "--controls")
     browser.open_panel()
     browser.press_in_panel("#switch")
     wait_for("the switch", lambda: browser.badge() == "", 5)
     browser.close_panel()
     is_off()
     switch_on(browser)
+    again = page(env, "read", "--tab", tab, "--controls")
+    refs = [
+        {int(n) for n in re.findall(r"\[e(\d+)\]", text)}
+        for text in (first, again)
+    ]
+    assert refs[0] and max(refs[0]) < min(refs[1]), refs
     browser.reload_extension()
     wait_for(
         "tabctl to be back",
@@ -986,6 +997,12 @@ def check_app(env: dict, _browser: Browser) -> None:
     page(env, "click", box, "--tab", tab)
     said = page(env, "read", "--tab", tab)
     assert "ticked true" in said, said
+    page(env, "click", ref_of(said, '"Find"'), "--tab", tab)
+    page(env, "click", ref_of(said, '"Where"'), "--tab", tab)
+    action = ref_of(said, '"Action"')
+    told = page(env, "select", action, "Archive", "--tab", tab)
+    assert 'which now shows "Pick one"' in told, told
+    assert "elsewhere" in page(env, "read", "--tab", tab)
     print("ok: common layouts and widgets work")
 
 

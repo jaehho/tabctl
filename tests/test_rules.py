@@ -86,6 +86,12 @@ class ParseRules(unittest.TestCase):
             self.assertIn(message, str(e.exception))
 
 
+class BrokenRules(unittest.TestCase):
+    def test_a_rule_that_is_no_table_is_named(self):
+        with self.assertRaisesRegex(ValueError, "rule 1"):
+            parse_rules({"group": [1]})
+
+
 class PlanSteps(unittest.TestCase):
     def test_makes_a_group_per_rule(self):
         listing = make_listing(

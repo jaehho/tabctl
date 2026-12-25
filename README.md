@@ -180,7 +180,7 @@ Then, from a clean `main` that matches GitHub:
 make release VERSION=0.3.1
 ```
 
-It runs the tests and lint, writes the version into `extension/manifest.json`, `pyproject.toml` and the package, has AMO sign the extension (it waits up to 15 minutes; Mozilla says signing can take up to 24 hours), adds the signed XPI to `updates.json` with its SHA-256, commits and tags `v0.3.1`, publishes the GitHub release, and pushes `main` last, so `updates.json` never names an XPI that is not up yet. If signing fails the version files go back as they were. If AMO took the upload but signing outlasted the wait, download the signed XPI from AMO's developer hub once it is ready and run `scripts/release 0.3.1 --signed-xpi PATH`.
+It runs the tests and lint, writes the version into `extension/manifest.json`, `pyproject.toml` and the package, has AMO sign the extension (it waits up to 15 minutes; Mozilla says signing can take up to 24 hours), commits and tags `v0.3.1`, publishes the GitHub release, and only then adds the signed XPI to `updates.json` with its SHA-256 and pushes `main`, so `updates.json` never names an XPI that is not up yet. If it breaks off after the tag, `scripts/release 0.3.1 --finish` does the rest. If signing fails the version files go back as they were. If AMO took the upload but signing outlasted the wait, download the signed XPI from AMO's developer hub once it is ready and run `scripts/release 0.3.1 --signed-xpi PATH`.
 
 `make xpi` builds the extension unsigned, as `dist/tabctl.xpi`, for trying a change in a Firefox that takes unsigned add-ons (Developer Edition, Nightly or ESR, with `xpinstall.signatures.required` set to false).
 

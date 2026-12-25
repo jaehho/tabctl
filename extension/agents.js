@@ -36,6 +36,10 @@ let isOn = false;
 let stopped = null;
 // Why the record on disk is not being written.
 let logProblem = null;
+// How many entries the record misses since agents were switched on, and how
+// many of them no later entry has told of yet.
+let missed = 0;
+let untold = 0;
 let switchedAt = 0;
 
 // The tabs agents have worked in since they were switched on, by tab id: {
@@ -55,6 +59,9 @@ let switchedAt = 0;
 //   sentLogin: whether page.js got as far as sending the login,
 //   isLeaving: whether the tab has asked for another page since the fill }
 const worked = new Map();
+// Where references begin in a tab that agents have not worked in, above those
+// from before agents were last switched off.
+let firstRef = 1;
 
 // What agents did, oldest first, as `recorded` writes it down.
 const log = [];
@@ -79,6 +86,8 @@ async function switchOn() {
   vault = { state: "loading" };
   stopped = null;
   logProblem = null;
+  missed = 0;
+  untold = 0;
   if (!tellHost({ event: "agents", on: true }, { isSigned: true })) {
     logProblem = "tabctl's command on this computer is not running or too old";
     vault = { state: "failed", reason: logProblem };
@@ -102,12 +111,13 @@ async function switchOn() {
 function switchOff() {
   isOn = false;
   switchedAt = 0;
+  firstRef = Math.max(firstRef, ...[...worked.values()].map((e) => e.nextRef));
   worked.clear();
   uploads.clear();
   forgetFilled();
   browser.webRequest?.onAuthRequired.removeListener(turnAway);
   vault = { state: "off" };
-  tellHost({ event: "agents", on: false }, { isSigned: true });
+  tellHost({ event: "agents", on: false, missed: untold }, { isSigned: true });
   showState();
 }
 
@@ -211,7 +221,8 @@ const compact = (entry) =>
 
 // Has the host write to disk what is about to be done, and waits until it is
 // there. Where it cannot be written, the panel says so and the work goes on.
-async function writeFirst(request, entry) {
+async function writeFirst(request, about) {
+  const entry = compact({ ...about, missed: untold });
   let timer;
   const answer = await new Promise((resolve) => {
     waitingEntries.set(request, resolve);
@@ -226,6 +237,16 @@ async function writeFirst(request, entry) {
     throw new Error("the command had already been given up, so nothing was done");
   }
   logProblem = answer.error ?? null;
+  if (answer.error) {
+    noteMissed();
+  } else {
+    untold -= entry.missed ?? 0;
+  }
+}
+
+function noteMissed() {
+  missed++;
+  untold++;
 }
 
 // What a command asks for. A look at the page tells the element's name, what
@@ -317,6 +338,8 @@ async function recorded(...asked) {
 
 async function carryOut(request, command, handler, args) {
   const record = await describeRequest(command, args);
+  // The user may switch agents off while this runs, and looks for it then.
+  const wasOn = isOn;
   const goesOn = isSameLook(command, record);
   let answer;
   try {
@@ -334,7 +357,7 @@ async function carryOut(request, command, handler, args) {
     record.element ??= error.element;
   }
   const { address, to, element, around, effect, result, said } = record;
-  if (isOn && !["check", "list"].includes(command)) {
+  if (wasOn && !["check", "list"].includes(command)) {
     log.push({
       ...toEntry(record),
       at: record.at,
@@ -400,6 +423,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
       isOn,
       stopped,
       logProblem,
+      missed,
       vault,
       access: ACCESS,
       log: log.toReversed(),
@@ -462,7 +486,7 @@ function requireOn() {
 function entryOf(tabId) {
   if (!worked.has(tabId)) {
     worked.set(tabId, {
-      nextRef: 1,
+      nextRef: firstRef,
       seen: null,
       checked: null,
       shown: 0,
@@ -862,6 +886,9 @@ function heedHost(message) {
   }
   if (message.logProblem !== undefined) {
     logProblem = message.logProblem;
+    if (message.isMissed) {
+      noteMissed();
+    }
     return;
   }
   if (message.vault) {

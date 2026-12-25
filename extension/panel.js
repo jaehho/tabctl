@@ -145,7 +145,9 @@ async function show() {
   part("problem").textContent =
     isOn && state.logProblem
       ? `What agents do is not written to disk: ${state.logProblem}.`
-      : "";
+      : state.missed > 0
+        ? `Entries that could not be written to disk: ${state.missed}.`
+        : "";
   part("switch").textContent = isOn ? "Switch off" : "Switch on";
   part("switch").disabled = false;
   showVault(state);

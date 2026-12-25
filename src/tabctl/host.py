@@ -50,6 +50,8 @@ REPLY_TIMEOUT_S = 4.0
 PAGE_TIMEOUT_S = 14.0
 # What Firefox takes in one message from a host.
 REQUEST_LIMIT = 1024 * 1024
+# Firefox hangs up on a longer one; this leaves room for the seal.
+FRAME_LIMIT = 1024 * 1024 - 1024
 PAGE_PREFIX = "page-"
 
 
@@ -148,9 +150,11 @@ class PageLog:
         if entry is not None:
             self._write(request_id, entry)
 
-    def switch(self, *, is_on: bool) -> None:
-        """Write that the user has switched agents on or off."""
-        self._write(0, {"command": f"switched {'on' if is_on else 'off'}"})
+    def switch(self, *, is_on: bool, missed: int | None = None) -> None:
+        """Write that the user has switched agents on or off, and how
+        many entries before this one could not be written."""
+        entry = {"command": f"switched {'on' if is_on else 'off'}"}
+        self._write(0, entry | ({"missed": missed} if missed else {}))
 
     def _write(self, request_id: object, entry: dict) -> None:
         now = datetime.now().astimezone()
@@ -167,12 +171,17 @@ def find_peer(writer: asyncio.StreamWriter) -> int:
     return pid
 
 
+def refuse_constant(name: str):
+    """NaN and Infinity are no JSON, and Firefox hangs up on them."""
+    raise ValueError(f"{name} is not JSON")
+
+
 async def answer_request(
     relay: Relay, line: bytes, *, timeout: float, log: PageLog, pid: int
 ):
     """The reply to one request line from the CLI."""
     try:
-        request = json.loads(line)
+        request = json.loads(line, parse_constant=refuse_constant)
         command, args = request["cmd"], request.get("args", {})
         is_page = command.startswith(PAGE_PREFIX)
         caller = describe_caller(request.get("caller"), pid)
@@ -197,12 +206,14 @@ async def answer_request(
         reply = {"ok": False, "error": error}
     except OSError as error:
         reply = {"ok": False, "error": f"cannot reach Firefox: {error}"}
+    except ValueError as error:
+        reply = {"ok": False, "error": f"bad request: {error}"}
     if is_page:
         unsaid = {"result": result, "said": reply.get("error")}
         try:
             log.end(request_id, reply.pop("log", unsaid))
         except LogError as error:
-            relay.tell({"logProblem": str(error)})
+            relay.tell({"logProblem": str(error), "isMissed": True})
     return reply
 
 
@@ -288,6 +299,11 @@ def send_native(channel: Channel, message: dict) -> None:
     )
     if "fill" in message:
         message = {**message, "fill": channel.hide(message["fill"])}
+    # Checked before it is sealed, which counts it as sent. A sealed
+    # message is JSON within JSON.
+    size = len(json.dumps(message if is_plain else json.dumps(message)))
+    if size > FRAME_LIMIT:
+        raise ValueError(f"{size} bytes are too many for one message")
     out = message if is_plain else channel.seal(message)
     sys.stdout.buffer.write(encode_native(out))
     sys.stdout.buffer.flush()
@@ -319,7 +335,9 @@ def heed_signed(
     elif event == "agents":
         problem = None
         try:
-            log.switch(is_on=message.get("on") is True)
+            log.switch(
+                is_on=message.get("on") is True, missed=message.get("missed")
+            )
         except LogError as error:
             problem = str(error)
         send({"logProblem": problem})

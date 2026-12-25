@@ -83,6 +83,8 @@ def parse_rules(document: dict) -> tuple[Rule, ...]:
 def parse_rule(number: int, table: dict) -> Rule:
     """One [[group]] table; number says which in an error."""
     where = f"rule {number}"
+    if not isinstance(table, dict):
+        raise ValueError(f"{where}: write it as a [[group]] table")  # noqa: TRY004
     unknown = set(table) - RULE_KEYS
     if unknown:
         raise ValueError(f"{where}: unknown key {', '.join(sorted(unknown))}")

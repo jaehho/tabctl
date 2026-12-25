@@ -1103,10 +1103,26 @@ globalThis.tabctlPage ??= (() => {
   function keepInTab(form, submitter) {
     const target =
       submitter?.getAttribute("formtarget") ?? form.getAttribute("target");
-    if (!staysInTab(form, target)) {
-      form.setAttribute("target", "_self");
-      submitter?.setAttribute("formtarget", "_self");
+    if (staysInTab(form, target)) {
+      return;
     }
+    const were = [
+      [form, "target"],
+      [submitter, "formtarget"],
+    ].map(([element, name]) => [element, name, element?.getAttribute(name)]);
+    for (const [element, name] of were) {
+      element?.setAttribute(name, "_self");
+    }
+    // The user's own click goes where the page meant it to.
+    setTimeout(() => {
+      for (const [element, name, value] of were) {
+        if (value === null) {
+          element.removeAttribute(name);
+        } else {
+          element?.setAttribute(name, value);
+        }
+      }
+    }, NOTICE_MS);
   }
 
   async function click(element) {
@@ -1389,9 +1405,15 @@ globalThis.tabctlPage ??= (() => {
       element.dispatchEvent(new Event("input", { bubbles: true }));
       element.dispatchEvent(new Event("change", { bubbles: true }));
     });
+    // A page may put another choice back, some once they have acted on it.
+    const [now] = element.selectedOptions;
+    const isKept = element.multiple || now === choice || now?.label === choice.label;
+    const shown = `"${cut(plain(squash(now?.label)), SAID_LIMIT)}"`;
     return {
       effect: "choose",
-      done: `chose ${label} in ${describe(element)}`,
+      done:
+        `chose ${label} in ${describe(element)}` +
+        (isKept ? "" : `, which now shows ${shown}`),
       changed: true,
     };
   }
@@ -1546,10 +1568,16 @@ globalThis.tabctlPage ??= (() => {
     }
     const done = `pressed ${key} in ${describe(element)}`;
     const outcome = keyOutcome(element, key);
-    const changed = await watching(element, () => pressOn(element, key));
-    return { ...outcome, done, changed };
+    let isPages = false;
+    const changed = await watching(element, () => {
+      isPages = !pressOn(element, key);
+    });
+    // Where the page has a use of its own for Enter, no form was sent.
+    const its = isPages && outcome.effect === "submit" && { effect: "press", to: null };
+    return { ...outcome, ...its, done, changed };
   }
 
+  // Whether the page left the key to Firefox.
   function pressOn(element, key) {
     const init = {
       key,
@@ -1569,6 +1597,7 @@ globalThis.tabctlPage ??= (() => {
       submitFrom(element);
     }
     element.dispatchEvent(new KeyboardEvent("keyup", init));
+    return goesOn;
   }
 
   // What Firefox does for a real Enter in a field.
