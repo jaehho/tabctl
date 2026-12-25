@@ -108,7 +108,7 @@ tabctl page log                            # the record of all this
 
 #### Logins
 
-When you switch agents on, `rbw` unlocks your vault, which may ask you for the master password. tabctl reads the logins into the memory of its native host and locks `rbw` again if it was locked before. It forgets them when you switch agents off or Firefox quits.
+When you switch agents on, `rbw` unlocks your vault, which may ask you for the master password. tabctl reads the logins into the memory of its native host and locks `rbw` again if it was locked before. It forgets them when you switch agents off or Firefox quits. That memory is kept out of swap, but hibernating writes all memory to disk, the logins with it: switch agents off before you hibernate, or encrypt your swap.
 
 A login is filled in only on an `https` page whose host and port are exactly those of an address saved with it, only in the page itself and not in a frame, and only when it is sent to the same site. If a site signs you in on another host, add that address to the login in Bitwarden. A one-time code is filled in too if its key is saved there. The agent gets to see neither the password nor the code, also when the page shows them afterwards. What is in password and code fields is never told, and an agent cannot type in them.
 
