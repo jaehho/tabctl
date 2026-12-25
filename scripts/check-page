@@ -1580,7 +1580,7 @@ def check_filled_code(env: dict, _browser: Browser) -> None:
 
 
 def check_stopped_login(env: dict, browser: Browser) -> None:
-    """Agents switched off while a login is filled in: it is not sent."""
+    """A login is not sent once agents are switched off during it."""
     tab = open_new(env, f"{DOCS}/busy")
     login = threading.Thread(
         target=base.run_tabctl, args=(env, "page", "login", "--tab", str(tab))
